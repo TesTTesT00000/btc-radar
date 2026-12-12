@@ -1,8 +1,8 @@
-"""Bitcoin Cycle Radar · رادار دورة البيتكوين — single-file edition.
+"""Bitcoin Cycle Radar PRO · رادار دورة البيتكوين — single-file edition.
 
 Upload this one file plus requirements.txt to GitHub and deploy on Streamlit Community
-Cloud. The `radar` package (data layer, metrics, engine, UI) is embedded below and loaded
-in memory at startup; the code is identical to the multi-file project.
+Cloud. The `radar` package (data layer, constitution V5.1 engine, metrics, UI) is embedded
+below and loaded in memory at startup; the code is identical to the multi-file project.
 
 Run locally:  streamlit run streamlit_app.py
 """
@@ -13,7 +13,7 @@ import sys
 import types
 
 _APP_DIR = os.path.dirname(os.path.abspath(__file__))
-_ORDER = ['config', 'http', 'cache', 'sources', 'engine', 'metrics', 'collect', 'ui']
+_ORDER = ['config', 'http', 'cache', 'sources', 'engine', 'metrics', 'collect', 'ui', 'v51', 'feed', 'ui_v51']
 _SOURCES: dict[str, str] = {}
 
 # ======================================================================
@@ -34,7 +34,7 @@ from __future__ import annotations
 
 import os
 
-APP_TITLE = "رادار دورة البيتكوين"
+APP_TITLE = "رادار دورة البيتكوين PRO"
 APP_SUBTITLE = "Bitcoin Cycle Radar"
 
 # How often the open dashboard re-runs itself (seconds).
@@ -67,6 +67,12 @@ TTL = {
     "stables": 1800,
     "etf": 3 * 3600,
     "chain": 600,
+    "btc_daily": 3 * 3600,
+    "fng_hist": 3600,
+    "hy": 6 * 3600,
+    "usdnok": 6 * 3600,
+    "coins": 120,
+    "derivs": 900,
 }
 
 # ---------------------------------------------------------------------------
@@ -79,22 +85,27 @@ VALUATION_RULES = {
     "drawdown": ((-60.0, -40.0, -20.0, -5.0), (-2, -1, 0, 1, 2)),   # % below ATH
     "mayer": ((0.8, 1.0, 1.5, 2.4), (-2, -1, 0, 1, 2)),             # price / 200-day MA
     "price_200wma": ((1.0, 1.5, 2.5, 4.0), (-2, -1, 0, 1, 2)),      # price / 200-week MA
-    "fng": ((26, 46, 56, 76), (-2, -1, 0, 1, 2)),                   # Fear & Greed 0-100
-    "mvrv": ((1.0, 1.5, 2.5, 3.2), (-2, -1, 0, 1, 2)),              # market cap / realized cap
+    "pi": ((0.45, 0.6, 0.8, 0.95), (-2, -1, 0, 1, 2)),              # 111-day MA / (2 x 350-day MA); 1.0 = past tops
+    "fng": ((15, 30, 55, 80), (-2, -1, 0, 1, 2)),                   # Fear & Greed 0-100 (Alternative.me)
+    "mvrv": ((0.8, 1.0, 2.0, 3.0), (-2, -1, 0, 1, 2)),              # market cap / realized cap
 }
 
 WEATHER_RULES = {
-    "fed": ((-0.20, -0.05, 0.05, 0.20), (2, 1, 0, -1, -2)),         # fed funds change, 90d, pct points
-    "cpi": ((-0.30, -0.10, 0.10, 0.30), (2, 1, 0, -1, -2)),         # CPI YoY change over 3 months, pct points
-    "us10y": ((-40.0, -15.0, 15.0, 40.0), (2, 1, 0, -1, -2)),       # 10Y yield change, 60d, bps
-    "real10y": ((-40.0, -15.0, 15.0, 40.0), (2, 1, 0, -1, -2)),     # 10Y TIPS yield change, 60d, bps
+    "fed": ((-0.40, -0.10, 0.10, 0.40), (2, 1, 0, -1, -2)),         # fed funds change, 90d, pct points
+    "cpi": ((-0.50, -0.15, 0.15, 0.50), (2, 1, 0, -1, -2)),         # CPI YoY change over 3 months, pct points
+    "us10y": ((-40.0, -10.0, 10.0, 40.0), (2, 1, 0, -1, -2)),       # 10Y yield change, 60d, bps
+    "real10y": ((-40.0, -10.0, 10.0, 40.0), (2, 1, 0, -1, -2)),     # 10Y TIPS yield change, 60d, bps
     "dxy": ((-3.0, -1.0, 1.0, 3.0), (2, 1, 0, -1, -2)),             # dollar index change, 60d, %
+    "hy": ((3.0, 4.5, 6.0, 1e9), (1, 0, -1, -2, -2)),               # high-yield spread level, %; 4.5 stress, 6 crisis
     "stables": ((-2.0, -0.5, 0.5, 2.0), (-2, -1, 0, 1, 2)),         # stablecoin supply change, 30d, %
-    "etf": ((-2.0, -0.5, 0.5, 2.0), (-2, -1, 0, 1, 2)),             # spot ETF net flow, last 10 days, $bn
+    "etf": ((-3.0, -1.0, 1.0, 3.0), (-2, -1, 0, 1, 2)),             # spot ETF net flow, last 30 sessions, $bn
 }
 
+# A 10-year yield above this level scores as a strong headwind whatever its trend (constitution V5.1).
+Y10_STRESS = 5.25
+
 # Weight of each metric inside its axis (default 1.0).
-WEIGHTS = {"fed": 2.0}
+WEIGHTS = {"fed": 2.0, "mvrv": 2.0}
 
 # Axis averages beyond these values pick the row / column of the matrix.
 THRESHOLDS = {"cheap": -0.75, "expensive": 0.75, "tailwind": 0.75, "headwind": -0.75}
@@ -647,8 +658,107 @@ def parse_farside(html: str) -> list[list]:
             if value is not None:
                 points[day.strftime("%Y-%m-%d")] = value * 1_000_000
         if points:
-            return _sorted_series(points)[-60:]
+            return _sorted_series(points)[-160:]
     raise ValueError("Farside table not found")
+
+
+# ---------------------------------------------------------------- Constitution V5.1 inputs
+def coinmetrics_daily(days: int = 400) -> list[list]:
+    """Daily close (PriceUSD) and MVRV (CapMVRVCur) from Coin Metrics: [[day, close, mvrv], ...]."""
+    data = get_json(
+        f"{COINMETRICS}/timeseries/asset-metrics",
+        params={"assets": "btc", "metrics": "PriceUSD,CapMVRVCur", "frequency": "1d",
+                "start_time": _start(days), "page_size": 10000},
+    )
+    return parse_coinmetrics_daily(data)
+
+
+def parse_coinmetrics_daily(data: dict) -> list[list]:
+    rows = {}
+    for row in data.get("data", []):
+        day = str(row.get("time") or "")[:10]
+        close, mvrv = _float(row.get("PriceUSD")), _float(row.get("CapMVRVCur"))
+        if day and close is not None:
+            rows[day] = [day, close, mvrv]
+    if not rows:
+        raise ValueError("no Coin Metrics daily rows")
+    return [rows[d] for d in sorted(rows)]
+
+
+def alternative_fng_history(limit: int = 120) -> list[list]:
+    return parse_fng_history(get_json("https://api.alternative.me/fng/", params={"limit": limit, "format": "json"}))
+
+
+def parse_fng_history(data: dict) -> list[list]:
+    points = {}
+    for row in data.get("data", []):
+        value = _float(row.get("value"))
+        if value is not None and row.get("timestamp"):
+            points[_day(int(row["timestamp"]))] = value
+    if not points:
+        raise ValueError("no Fear & Greed rows")
+    return _sorted_series(points)
+
+
+def frankfurter_usdnok(days: int = 150) -> list[list]:
+    """USD to NOK reference rates from the European Central Bank, via Frankfurter."""
+    data = get_json(f"https://api.frankfurter.dev/v1/{_start(days)}..", params={"from": "USD", "to": "NOK"})
+    return parse_frankfurter(data)
+
+
+def parse_frankfurter(data: dict) -> list[list]:
+    points = {}
+    rates = data.get("rates") or {}
+    if "NOK" in rates and data.get("date"):  # the /latest shape
+        rates = {data["date"]: rates}
+    for day, row in rates.items():
+        value = _float((row or {}).get("NOK"))
+        if value is not None:
+            points[str(day)[:10]] = value
+    if not points:
+        raise ValueError("no USD/NOK rates")
+    return _sorted_series(points)
+
+
+PORTFOLIO_COINS = ("bitcoin", "ethereum", "chainlink", "solana", "tether", "usd-coin")
+
+
+def coingecko_markets(ids=PORTFOLIO_COINS) -> dict:
+    data = get_json(
+        "https://api.coingecko.com/api/v3/coins/markets",
+        params={"vs_currency": "usd", "ids": ",".join(ids), "price_change_percentage": "24h"},
+        headers=_coingecko_headers(),
+    )
+    return parse_coingecko_markets(data)
+
+
+def parse_coingecko_markets(data: list) -> dict:
+    out = {}
+    for row in data or []:
+        price = _float(row.get("current_price"))
+        if row.get("id") and price:
+            out[row["id"]] = {"price": price, "change_24h": _float(row.get("price_change_percentage_24h")),
+                              "mcap": _float(row.get("market_cap"))}
+    if not out:
+        raise ValueError("no coin prices")
+    return out
+
+
+def okx_derivatives() -> dict:
+    """BTC perpetual funding rate and open interest on OKX (public, no key)."""
+    fund = get_json("https://www.okx.com/api/v5/public/funding-rate", params={"instId": "BTC-USDT-SWAP"})
+    oi = get_json("https://www.okx.com/api/v5/public/open-interest", params={"instType": "SWAP", "instId": "BTC-USDT-SWAP"})
+    return parse_okx(fund, oi)
+
+
+def parse_okx(fund: dict, oi: dict) -> dict:
+    f = (fund.get("data") or [{}])[0]
+    o = (oi.get("data") or [{}])[0]
+    rate = _float(f.get("fundingRate"))
+    if rate is None:
+        raise ValueError("no funding rate")
+    return {"funding_pct": rate * 100, "funding_annual_pct": rate * 100 * 3 * 365,
+            "oi_usd": _float(o.get("oiUsd")), "date": _day(int(o.get("ts") or f.get("fundingTime") or 0) / 1000)}
 
 
 # ---------------------------------------------------------------- Chain / halving
@@ -743,25 +853,27 @@ class Cell:
     tone: str  # go | steady | warn | stop
 
 
+# Market context only. The constitution (v51.py) decides what to buy or sell; this grid
+# describes the backdrop, as Part 10 of the constitution asks of the dashboard.
 MATRIX: dict[tuple[str, str], Cell] = {
-    ("cheap", "tailwind"): Cell("شراء قوي", "AGGRESSIVE BUY",
-                                "ضاعف الشراء الدوري، واستخدم ربع الكاش الاحتياطي على دفعات.", 2.0, 0, "go"),
-    ("cheap", "neutral"): Cell("شراء متزايد", "BUY MORE",
-                               "زِد الشراء الدوري مرة ونصف، واحتفظ بباقي الكاش.", 1.5, 0, "go"),
-    ("cheap", "headwind"): Cell("تجميع بطيء واحتفاظ بالكاش", "SLOW ACCUMULATION & HOLD CASH",
-                                "اشترِ بالمبلغ الأساسي فقط، واحتفظ بالكاش لقاع قد يكون أعمق.", 1.0, 0, "go"),
-    ("fair", "tailwind"): Cell("استمر في الشراء الدوري", "STEADY DCA",
-                               "الشراء الدوري بالمبلغ الأساسي.", 1.0, 0, "steady"),
-    ("fair", "neutral"): Cell("استمر في الخطة", "HOLD & DCA",
-                              "الشراء الدوري بالمبلغ الأساسي دون زيادة.", 1.0, 0, "steady"),
-    ("fair", "headwind"): Cell("احتفظ بالكاش", "HOLD CASH",
-                               "خفّض الشراء الدوري إلى النصف وانتظر تحسن الطقس.", 0.5, 0, "warn"),
-    ("expensive", "tailwind"): Cell("احتفظ وابدأ جني الأرباح", "HOLD & TRIM",
-                                    "أوقف الشراء الجديد، وبِع 10% من أرباحك.", 0.0, 10, "warn"),
-    ("expensive", "neutral"): Cell("جني الأرباح", "TAKE PROFIT",
-                                   "أوقف الشراء، وبِع 20% من أرباحك على دفعات.", 0.0, 20, "stop"),
-    ("expensive", "headwind"): Cell("خفّض المخاطرة", "REDUCE RISK",
-                                    "بِع 30% من أرباحك على دفعات وارفع نسبة الكاش.", 0.0, 30, "stop"),
+    ("cheap", "tailwind"): Cell("رخيص + رياح داعمة", "CHEAP · TAILWIND",
+                                "السعر منخفض تاريخياً والسيولة داعمة.", 1.0, 0, "go"),
+    ("cheap", "neutral"): Cell("رخيص + طقس محايد", "CHEAP · NEUTRAL",
+                               "السعر منخفض تاريخياً والاقتصاد بلا اتجاه واضح.", 1.0, 0, "go"),
+    ("cheap", "headwind"): Cell("رخيص + رياح معاكسة", "CHEAP · HEADWIND",
+                                "السعر منخفض تاريخياً لكن الفائدة والسيولة ضاغطة، وقد يطول القاع.", 1.0, 0, "go"),
+    ("fair", "tailwind"): Cell("عادل + رياح داعمة", "FAIR · TAILWIND",
+                               "السعر في منتصف نطاقه والسيولة داعمة.", 1.0, 0, "steady"),
+    ("fair", "neutral"): Cell("عادل + طقس محايد", "FAIR · NEUTRAL",
+                              "لا إشارة قوية في أي اتجاه.", 1.0, 0, "steady"),
+    ("fair", "headwind"): Cell("عادل + رياح معاكسة", "FAIR · HEADWIND",
+                               "السعر في منتصف نطاقه والسيولة ضاغطة.", 1.0, 0, "warn"),
+    ("expensive", "tailwind"): Cell("غالٍ + رياح داعمة", "EXPENSIVE · TAILWIND",
+                                    "السعر مرتفع تاريخياً والسيولة ما زالت داعمة.", 1.0, 0, "warn"),
+    ("expensive", "neutral"): Cell("غالٍ + طقس محايد", "EXPENSIVE · NEUTRAL",
+                                   "السعر مرتفع تاريخياً: راجع مستويات سلم الخروج في محفظتك.", 1.0, 0, "stop"),
+    ("expensive", "headwind"): Cell("غالٍ + رياح معاكسة", "EXPENSIVE · HEADWIND",
+                                    "أخطر سياق تاريخياً: سعر مرتفع وسيولة ضاغطة.", 1.0, 0, "stop"),
 }
 
 
@@ -893,7 +1005,7 @@ from datetime import date, datetime, timedelta, timezone
 import pandas as pd
 
 from .cache import CACHED, LIVE, UNAVAILABLE, Fetched
-from .config import (HALVING_INTERVAL, KNOWN_HALVINGS, VALUATION_RULES, WEATHER_RULES,
+from .config import (HALVING_INTERVAL, KNOWN_HALVINGS, VALUATION_RULES, WEATHER_RULES, Y10_STRESS,
                      weight_of)
 from .engine import band_score
 
@@ -1016,6 +1128,10 @@ def build_metrics(data: dict[str, Fetched], now: datetime | None = None) -> tupl
     weekly = hist.resample("W-SUN").last().dropna() if hist is not None else None
     if weekly is not None and len(weekly) >= 200:
         ma200w = float(weekly.iloc[-200:].mean())
+    pi = None
+    if hist is not None and len(hist) >= 350:
+        pi = float(hist.iloc[-111:].mean()) / (2 * float(hist.iloc[-350:].mean()))
+    ma50 = float(hist.iloc[-50:].mean()) if hist is not None and len(hist) >= 50 else None
     mayer = price / ma200d if price and ma200d else None
     ratio_200w = price / ma200w if price and ma200w else None
     slope = (ma200d / ma200d_prev - 1) * 100 if ma200d and ma200d_prev else None
@@ -1023,7 +1139,7 @@ def build_metrics(data: dict[str, Fetched], now: datetime | None = None) -> tupl
     if hist is not None and len(hist) > 30:
         year = hist.loc[hist.index[-1] - pd.Timedelta(days=365):]
         days_since_low = (hist.index[-1] - year.idxmin()).days
-    ctx.update(ma200d=ma200d, ma200w=ma200w, mayer=mayer, ratio_200w=ratio_200w,
+    ctx.update(ma200d=ma200d, ma200w=ma200w, mayer=mayer, ratio_200w=ratio_200w, pi=pi, ma50=ma50,
                ma200d_slope=slope, days_since_low=days_since_low)
 
     hist_day = _last_day(hist)
@@ -1045,6 +1161,10 @@ def build_metrics(data: dict[str, Fetched], now: datetime | None = None) -> tupl
                        [spot_f if spot else None, hist_f], data_date=hist_day,
                        note="" if ma200w else "يحتاج 200 أسبوع من التاريخ",
                        detail=f"متوسط 200 أسبوع {iso(usd(ma200w))}"))
+
+    out.append(_metric("pi", "مؤشر Pi للقمة · Pi Cycle Top ratio", "valuation", pi,
+                       f"{pi:.2f}" if pi else "", VALUATION_RULES["pi"], [hist_f], data_date=hist_day,
+                       detail="متوسط 111 يوماً ÷ ضعف متوسط 350 يوماً؛ 1.00 = قمم الدورات السابقة"))
 
     fng_f = data.get("fng")
     fng = fng_f.payload if fng_f and fng_f.ok else None
@@ -1087,9 +1207,12 @@ def build_metrics(data: dict[str, Fetched], now: datetime | None = None) -> tupl
         chg = None
         if s is not None and (past := value_days_ago(s, 60)) is not None:
             chg = (float(s.iloc[-1]) - past) * 100
-        out.append(_metric(key, label, "weather", chg, f"{s.iloc[-1]:.2f}%" if chg is not None else "",
-                           WEATHER_RULES[key], [data.get(key)], data_date=_last_day(s),
-                           detail=f"التغير خلال 60 يوماً {iso(signed(chg, 0, ' bp'))}"))
+        m = _metric(key, label, "weather", chg, f"{s.iloc[-1]:.2f}%" if chg is not None else "",
+                    WEATHER_RULES[key], [data.get(key)], data_date=_last_day(s),
+                    detail=f"التغير خلال 60 يوماً {iso(signed(chg, 0, ' bp'))}")
+        if key == "us10y" and s is not None and float(s.iloc[-1]) > Y10_STRESS:
+            m.score, m.note = -2, f"فوق {Y10_STRESS}%: ضغط حسب دستورك"
+        out.append(m)
 
     dxy_f = data.get("dxy")
     dxy = series_of(dxy_f)
@@ -1103,6 +1226,13 @@ def build_metrics(data: dict[str, Fetched], now: datetime | None = None) -> tupl
                        note="بديل: مؤشر الدولار الواسع من FRED" if broad else "",
                        detail=f"التغير خلال 60 يوماً {iso(signed(dxy_chg, 1, '%'))}"))
 
+    hy = series_of(data.get("hy"))
+    hy_level = float(hy.iloc[-1]) if hy is not None else None
+    out.append(_metric("hy", "فارق السندات عالية المخاطر · HY Spread", "weather", hy_level,
+                       f"{hy_level:.2f}%" if hy_level is not None else "", WEATHER_RULES["hy"],
+                       [data.get("hy")], data_date=_last_day(hy),
+                       detail="فوق 4.5% ضغط، وفوق 6% أزمة"))
+
     st = series_of(data.get("stables"))
     st_chg = None
     if st is not None and (past := value_days_ago(st, 30)):
@@ -1115,11 +1245,11 @@ def build_metrics(data: dict[str, Fetched], now: datetime | None = None) -> tupl
     etf = series_of(data.get("etf"))
     etf_bn = None
     if etf is not None and len(etf) >= 3:
-        etf_bn = float(etf.iloc[-10:].sum()) / 1e9
-    out.append(_metric("etf", "تدفقات ETF · US Spot ETF Flows (10d)", "weather", etf_bn,
+        etf_bn = float(etf.iloc[-30:].sum()) / 1e9
+    out.append(_metric("etf", "تدفقات ETF · US Spot ETF Flows (30 sessions)", "weather", etf_bn,
                        f"{'+' if etf_bn >= 0 else '−'}${abs(etf_bn):.2f}B" if etf_bn is not None else "",
                        WEATHER_RULES["etf"], [data.get("etf")], data_date=_last_day(etf),
-                       detail=f"صافي آخر {iso(min(10, len(etf)))} أيام تداول" if etf is not None else ""))
+                       detail=f"صافي آخر {iso(min(30, len(etf)))} جلسة تداول" if etf is not None else ""))
 
     # ---- cycle timing (block height from the chain, ATH date from CoinGecko)
     chain_f = data.get("chain")
@@ -1197,6 +1327,12 @@ PROVIDERS = {
         ("SoSoValue", sources.sosovalue_etf),
         ("Farside", sources.farside_etf),
     ],
+    "btc_daily": [("Coin Metrics", sources.coinmetrics_daily)],
+    "fng_hist": [("Alternative.me", sources.alternative_fng_history)],
+    "hy": [("FRED (BAMLH0A0HYM2)", lambda: sources.fred_series("BAMLH0A0HYM2", years=1))],
+    "usdnok": [("ECB via Frankfurter", sources.frankfurter_usdnok)],
+    "coins": [("CoinGecko", sources.coingecko_markets)],
+    "derivs": [("OKX", sources.okx_derivatives)],
     "chain": [
         ("mempool.space", sources.chain_state),
         ("blockstream.info", lambda: sources.chain_state("https://blockstream.info/api")),
@@ -1352,8 +1488,8 @@ def header(data: dict, now: datetime) -> str:
         counts[fetched.status] = counts.get(fetched.status, 0) + 1
     return _join(
         '<div class="rr rr-head"><div>',
-        '<h1 class="rr-h1">رادار دورة البيتكوين</h1>',
-        f'<div class="rr-sub">Bitcoin Cycle Radar · تحديث تلقائي كل {REFRESH_SECONDS // 60} دقائق</div></div>',
+        '<h1 class="rr-h1">رادار دورة البيتكوين PRO</h1>',
+        f'<div class="rr-sub">Bitcoin Cycle Radar PRO · دستورك V5.1 · تحديث تلقائي كل {REFRESH_SECONDS // 60} دقائق</div></div>',
         '<div class="rr-health">',
         f'المصادر: <b>{counts["live"]}</b> مباشر · <b>{counts["cached"]}</b> مخزّن · <b>{counts["unavailable"]}</b> غير متاح<br>',
         f'آخر تشغيل <span class="num">{now.strftime("%Y-%m-%d %H:%M")} UTC</span></div></div>',
@@ -1433,7 +1569,7 @@ def matrix(sig, cells: dict) -> str:
         for v_key in ("cheap", "fair", "expensive"):
             cell = cells[(v_key, w_key)]
             on = v_key == sig.v_key and w_key == sig.w_key
-            plan = f"شراء ×{cell.dca_multiplier:g}" if cell.sell_pct == 0 else f"بيع {cell.sell_pct}% من الأرباح"
+            plan = escape(cell.action_ar)
             dot = ""
             if on and sig.valuation.score is not None and sig.weather.score is not None:
                 lo, hi = _V_BANDS[v_key]
@@ -1510,8 +1646,8 @@ def cycle_card(ctx: dict, phase: dict) -> str:
         f'<p class="cap">حسب السعر: <b style="color:var(--ink)">{escape(phase["price_ar"])}</b> · '
         f'حسب ساعة التنصيف: <b style="color:var(--warn)">{escape(phase["clock_ar"])}</b></p>',
         svg,
-        '<div class="rr-qs"><div><b>التراكم</b>اشترِ</div><div><b>الصعود</b>احتفظ</div>'
-        '<div><b>التوزيع</b>بِع تدريجياً</div><div><b>الهبوط</b>اجمع ببطء</div></div>',
+        '<div class="rr-qs"><div><b>التراكم</b>قاع ممتد</div><div><b>الصعود</b>اتجاه صاعد</div>'
+        '<div><b>التوزيع</b>قرب القمة</div><div><b>الهبوط</b>اتجاه هابط</div></div>',
         '<div class="rr-legend"><span><i></i>حسب السعر والمتوسطات</span><span><i class="o"></i>حسب ساعة التنصيف</span></div>',
         f'<div class="rr-facts">{facts_html}</div></div>',
     )
@@ -1573,7 +1709,8 @@ def methodology() -> str:
         "fng": "الخوف والطمع", "mvrv": "MVRV", "fed": "تغير الفائدة خلال 90 يوماً (نقطة)",
         "cpi": "تغير التضخم السنوي خلال 3 أشهر (نقطة)", "us10y": "تغير عائد 10 سنوات خلال 60 يوماً (bp)",
         "real10y": "تغير العائد الحقيقي خلال 60 يوماً (bp)", "dxy": "تغير الدولار خلال 60 يوماً (%)",
-        "stables": "تغير العملات المستقرة خلال 30 يوماً (%)", "etf": "صافي تدفقات ETF آخر 10 أيام ($ مليار)",
+        "stables": "تغير العملات المستقرة خلال 30 يوماً (%)", "etf": "صافي تدفقات ETF آخر 30 جلسة ($ مليار)",
+        "pi": "مؤشر Pi للقمة", "hy": "فارق السندات عالية المخاطر (%)",
     }
     rules = "".join(f"<li><b>{names[k]}</b>{' (وزن ×' + format(WEIGHTS[k], 'g') + ')' if k in WEIGHTS else ''}: "
                     f'<code>{_rule_text(r)}</code></li>'
@@ -1585,6 +1722,8 @@ def methodology() -> str:
         f"ومتوسط درجات الطقس يحدد الصف (≥ {THRESHOLDS['tailwind']:g} داعم، ≤ {THRESHOLDS['headwind']:g} ضاغط). "
         "إذا غاب أكثر من نصف وزن أحد المحورين يُعتبر ذلك المحور محايداً.</p>",
         f"<ul>{rules}</ul>",
+        "<p>عائد 10 سنوات فوق 5.25% يأخذ −2 مهما كان اتجاهه، كما في دستورك. هذه المصفوفة سياق للمعلومة فقط؛ "
+        "القرار لقواعد دستورك في تبويب «اليوم».</p>",
         "<p>ثقة الإشارة = تغطية البيانات (القيمة المخزّنة تُحسب نصفاً) × اتفاق المؤشرات × البعد عن حدود المربعات.</p>",
         "<p>كل مصدر له سلسلة بدائل؛ وإذا فشلت كلها تُعرض آخر قيمة ناجحة مع وقتها بدلاً من التوقف.</p></div>",
     )
@@ -1593,7 +1732,867 @@ def methodology() -> str:
 def footer() -> str:
     return ('<div class="rr rr-foot">أداة تعليمية تطبّق قواعد ثابتة على بيانات عامة، وليست نصيحة مالية. '
             "الأنماط التاريخية قد لا تتكرر.<br>Data: CoinGecko · Coin Metrics · Alternative.me · FRED · "
-            "Yahoo Finance · DefiLlama · SoSoValue/Farside · mempool.space</div>")
+            "Yahoo Finance · DefiLlama · SoSoValue/Farside · ECB · OKX · mempool.space</div>")
+'''
+
+# ======================================================================
+# radar/v51.py
+# ======================================================================
+_SOURCES['v51'] = r'''"""The user's constitution V5.1 as code.
+
+Every number here comes from the constitution text. The same rules run in the
+Claude version of the radar (calc.js), and tests/test_v51.py checks that both
+give the same answers on the same data.
+"""
+from __future__ import annotations
+
+import math
+from datetime import date, datetime, timedelta, timezone
+
+UTC = timezone.utc
+
+PLAN = {
+    "targets": {"btc": 45, "eth": 25, "link": 15, "sol": 10, "hr": 5},
+    "caps": {"btc": None, "eth": 35, "link": 20, "sol": 15, "hr": 7.5},
+    "stop_pct": {"btc": 35, "eth": 35, "link": 45, "sol": 45, "hr": 45},
+    "ladder": (2, 3, 5), "ladder_sell_pct": 20, "hr_sell_2x_pct": 50,
+    "fng_max": 15, "fng_days": 7, "mvrv_max": 0.80, "drop_pct": 25, "drop_window": 90,
+    "tranche_gap_days": 30, "deadline_months": 18,
+    "thesis_mvrv": 0.70, "thesis_months": 6, "thesis_stable_pct": -15, "thesis_etf_months": 3,
+    "freeze_pct": 15, "tax_pct": 22, "rebalance_pts": 5, "hr_buy_at": 150,
+    "monthly": 175, "tranche": 300, "tranches": 3,
+    "sol_review": "2027-06-30", "hy_stress": 4.5, "hy_crisis": 6.0, "y10_stress": 5.25,
+}
+
+ASSETS = (
+    {"k": "btc", "id": "bitcoin", "name": "BTC"},
+    {"k": "eth", "id": "ethereum", "name": "ETH"},
+    {"k": "link", "id": "chainlink", "name": "LINK"},
+    {"k": "sol", "id": "solana", "name": "SOL"},
+    {"k": "hr", "id": None, "name": "عالية المخاطر"},
+)
+
+PORTFOLIO_FIELDS = (
+    "start_date", "monthly", "tranche", "tranches_total", "tranches_done", "last_tranche",
+    "g1", "g2", "g3", "g4", "g5",
+    "btc_units", "btc_cost", "btc_done", "btc_peak",
+    "eth_units", "eth_cost", "eth_done", "eth_peak",
+    "link_units", "link_cost", "link_done", "link_peak",
+    "sol_units", "sol_cost", "sol_done", "sol_peak",
+    "hr_value", "hr_cost", "hr_cash", "hr_done",
+)
+
+
+# ------------------------------------------------------------------ helpers
+def num(v) -> float | None:
+    if v is None or v == "" or isinstance(v, bool):
+        return None
+    try:
+        out = float(v)
+    except (TypeError, ValueError):
+        return None
+    return out if math.isfinite(out) else None
+
+
+def _round(x, digits):
+    if x is None or not math.isfinite(x):
+        return None
+    # JS Math.round: half up (towards +inf)
+    f = 10 ** digits
+    return math.floor(x * f + 0.5) / f
+
+
+def r1(x): return _round(x, 1)
+def r2(x): return _round(x, 2)
+def r4(x): return _round(x, 4)
+def rint(x): return None if x is None else int(math.floor(x + 0.5))
+
+
+def is_day(s) -> bool:
+    if not isinstance(s, str) or len(s) != 10:
+        return False
+    try:
+        date.fromisoformat(s)
+        return True
+    except ValueError:
+        return False
+
+
+def add_days(d: str, n: int) -> str:
+    return (date.fromisoformat(d) + timedelta(days=n)).isoformat()
+
+
+def add_months(d: str, n: int) -> str:
+    """Same as JS setUTCMonth: overflowing days roll into the next month."""
+    x = date.fromisoformat(d)
+    m = x.month - 1 + n
+    y, m = x.year + m // 12, m % 12 + 1
+    first = date(y, m, 1)
+    return (first + timedelta(days=x.day - 1)).isoformat()
+
+
+def boolish(v) -> bool:
+    return v is True or v in ("true", "True", 1, "1", "on")
+
+
+def _today(now: datetime | None) -> str:
+    return (now or datetime.now(UTC)).astimezone(UTC).date().isoformat()
+
+
+# ------------------------------------------------------------------ daily readings
+def feed_stats(feed: list[dict], months: list[dict], now: datetime | None = None) -> dict | None:
+    """Daily close, MVRV, fear streak, ETF months, macro changes: the inputs of every rule."""
+    rows = []
+    for r in feed:
+        d = str(r.get("date") or "")[:10]
+        if not is_day(d):
+            continue
+        rows.append({"date": d, "close": num(r.get("close")), "mvrv": num(r.get("mvrv")), "fng": num(r.get("fng")),
+                     "etf": num(r.get("etf_musd")), "dff": num(r.get("dff")), "dgs10": num(r.get("dgs10")),
+                     "dfii10": num(r.get("dfii10")), "hy": num(r.get("hy")), "dxy": num(r.get("dxy")),
+                     "usdnok": num(r.get("usdnok"))})
+    rows.sort(key=lambda r: r["date"])
+    if not rows:
+        return None
+
+    def last(k):
+        for r in reversed(rows):
+            if r[k] is not None:
+                return r
+        return None
+
+    def before(k, d):
+        best = None
+        for r in rows:
+            if r["date"] <= d and r[k] is not None:
+                best = r
+        return best
+
+    closes = [r for r in rows if r["close"] is not None]
+    lc = closes[-1] if closes else None
+    hi = drop = prev = day_chg = vol30 = None
+    if lc:
+        start = add_days(lc["date"], -PLAN["drop_window"])
+        for r in closes:
+            if r["date"] > start and (hi is None or r["close"] > hi["close"]):
+                hi = r
+        drop = (lc["close"] / hi["close"] - 1) * 100 if hi else None
+        prev = closes[-2] if len(closes) > 1 else None
+        day_chg = (lc["close"] / prev["close"] - 1) * 100 if prev else None
+        tail = closes[-31:]
+        lr = [math.log(tail[i]["close"] / tail[i - 1]["close"]) for i in range(1, len(tail))]
+        if len(lr) >= 20:
+            m = sum(lr) / len(lr)
+            vol30 = math.sqrt(sum((x - m) ** 2 for x in lr) / (len(lr) - 1)) * math.sqrt(365) * 100
+    lm = next((r for r in reversed(rows) if r["mvrv"] is not None and r["close"] is not None), None)
+    rp = lm["close"] / lm["mvrv"] if lm else None
+
+    fr = [r for r in rows if r["fng"] is not None]
+    streak, streak_from = 0, None
+    for i in range(len(fr) - 1, -1, -1):
+        if fr[i]["fng"] >= PLAN["fng_max"]:
+            break
+        if i < len(fr) - 1 and (date.fromisoformat(fr[i + 1]["date"]) - date.fromisoformat(fr[i]["date"])).days != 1:
+            break
+        streak += 1
+        streak_from = fr[i]["date"]
+
+    er = [r for r in rows if r["etf"] is not None]
+    e30 = er[-30:]
+    etf30 = sum(r["etf"] for r in e30) if e30 else None
+    cur_month = (lc["date"] if lc else rows[-1]["date"])[:7]
+    mk = sorted({r["date"][:7] for r in er if r["date"][:7] < cur_month})
+    first_etf = er[0]["date"] if er else None
+    msum = [{"m": m, "sum": sum(r["etf"] for r in er if r["date"][:7] == m),
+             "full": bool(first_etf and first_etf <= m + "-03")} for m in mk]
+    neg_months = 0
+    for x in reversed(msum):
+        if not x["full"] or x["sum"] >= 0:
+            break
+        neg_months += 1
+    last_m = msum[-3:]
+
+    ends = []
+    for m in sorted({r["date"][:7] for r in closes if r["date"][:7] < cur_month}):
+        e = before("mvrv", m + "-31")
+        if e and e["date"][:7] == m:
+            ends.append(e["mvrv"])
+    low_months = 0
+    for v in reversed(ends):
+        if v >= PLAN["thesis_mvrv"]:
+            break
+        low_months += 1
+
+    def change(k, days):
+        lr_ = last(k)
+        if not lr_:
+            return None, None, None
+        b = before(k, add_days(lr_["date"], -days))
+        return lr_[k], (lr_[k] - b[k]) if b else None, lr_["date"]
+
+    dff, dff_ch, dff_d = change("dff", 90)
+    y10, y10_ch, y10_d = change("dgs10", 60)
+    ry, ry_ch, _ = change("dfii10", 60)
+    hy, hy_ch, hy_d = change("hy", 30)
+    dl = last("dxy")
+    db = before("dxy", add_days(dl["date"], -60)) if dl else None
+    nk, fl = last("usdnok"), last("fng")
+
+    cm = []
+    for m in months or []:
+        key = str(m.get("month") or "")[:7]
+        yoy = num(m.get("cpi_yoy"))
+        if yoy is not None and len(key) == 7 and key[4] == "-":
+            cm.append({"m": key, "yoy": yoy})
+    cm.sort(key=lambda x: x["m"])
+    cl = cm[-1] if cm else None
+    c3 = None
+    if cl:
+        lim = add_months(cl["m"] + "-01", -3)[:7]
+        older = [x for x in cm if x["m"] <= lim]
+        c3 = older[-1] if older else None
+
+    as_of = rows[-1]["date"]
+
+    def bp(x):
+        return None if x is None else rint(x * 100)
+
+    return {
+        "feed_date": as_of,
+        "feed_age_days": max(0, (date.fromisoformat(_today(now)) - date.fromisoformat(as_of)).days),
+        "close": r2(lc["close"]) if lc else None, "close_date": lc["date"] if lc else None,
+        "prev_close": r2(prev["close"]) if prev else None, "day_change_pct": r1(day_chg),
+        "hi90": r2(hi["close"]) if hi else None, "hi90_date": hi["date"] if hi else None, "drop_pct": r1(drop),
+        "c_trigger_price": rint(hi["close"] * (1 - PLAN["drop_pct"] / 100)) if hi else None,
+        "vol30_pct": r1(vol30),
+        "mvrv": r4(lm["mvrv"]) if lm else None, "mvrv_date": lm["date"] if lm else None,
+        "realized_price": rint(rp) if rp else None,
+        "b_trigger_price": rint(rp * PLAN["mvrv_max"]) if rp else None,
+        "thesis_price": rint(rp * PLAN["thesis_mvrv"]) if rp else None,
+        "fng": fl["fng"] if fl else None, "fng_date": fl["date"] if fl else None,
+        "fng_streak": streak, "fng_streak_from": streak_from,
+        "etf_30_bn": r2(etf30 / 1000) if etf30 is not None else None, "etf_sessions": len(e30),
+        **{f"etf_m{i + 1}": (r2(last_m[i]["sum"] / 1000) if i < len(last_m) else None) for i in range(3)},
+        **{f"etf_m{i + 1}_label": (last_m[i]["m"] if i < len(last_m) else None) for i in range(3)},
+        "etf_neg_months": neg_months, "mvrv_low_months": low_months,
+        "dff": dff, "dff_change_bp": bp(dff_ch), "dff_date": dff_d,
+        "us10y": y10, "us10y_change_bp": bp(y10_ch), "us10y_date": y10_d,
+        "real10y": ry, "real10y_change_bp": bp(ry_ch),
+        "hy": hy, "hy_change_bp": bp(hy_ch), "hy_date": hy_d,
+        "dollar": r2(dl["dxy"]) if dl else None,
+        "dollar_change_pct": r1((dl["dxy"] / db["dxy"] - 1) * 100) if dl and db else None,
+        "usdnok": nk["usdnok"] if nk else None, "usdnok_date": nk["date"] if nk else None,
+        "cpi_yoy": cl["yoy"] if cl else None, "cpi_month": cl["m"] if cl else None,
+        "cpi_yoy_3m_ago": c3["yoy"] if c3 else None,
+    }
+
+
+# ------------------------------------------------------------------ portfolio
+def holdings(portfolio: dict | None, prices: dict, fs: dict | None) -> list[dict]:
+    """Per asset: value and weight against target and cap, next exit level, NOK tax, trailing stop."""
+    p, fs = portfolio or {}, fs or {}
+    nok = num(fs.get("usdnok"))
+    hr_cash = num(p.get("hr_cash")) or 0
+    base = []
+    for a in ASSETS:
+        units, cost = num(p.get(a["k"] + "_units")) or 0, num(p.get(a["k"] + "_cost")) or 0
+        px = None if a["k"] == "hr" else num((prices.get(a["id"]) or {}).get("price"))
+        value = (num(p.get("hr_value")) or 0) if a["k"] == "hr" else (None if px is None else units * px)
+        base.append((a, units, cost, px, value))
+    total = sum(b[4] or 0 for b in base) + hr_cash
+    out = []
+    for a, units, cost, px, value in base:
+        k = a["k"]
+        sleeve = (value or 0) + (hr_cash if k == "hr" else 0)
+        weight = sleeve / total * 100 if total > 0 else None
+        avg = None if k == "hr" else (cost / units if units > 0 and cost > 0 else None)
+        if k == "hr":
+            multiple = value / cost if cost > 0 and value else None
+        else:
+            multiple = px / avg if avg and px else None
+        done = num(p.get(k + "_done")) or 0
+        levels = (2,) if k == "hr" else PLAN["ladder"]
+        nxt = next((L for L in levels if L > done), None)
+        reached = nxt is not None and multiple is not None and multiple >= nxt
+        sold_levels = len([L for L in PLAN["ladder"] if L <= done])
+        base_units = num(p.get(k + "_base")) or (units / max(0.2, 1 - PLAN["ladder_sell_pct"] / 100 * sold_levels) if units > 0 else 0)
+        sell_pct = PLAN["hr_sell_2x_pct"] if k == "hr" else PLAN["ladder_sell_pct"]
+        if nxt is None:
+            sell_units = sell_value = sell_cost = None
+        elif k == "hr":
+            sell_units = units * sell_pct / 100
+            sell_value = (value or 0) * sell_pct / 100
+            sell_cost = cost * sell_pct / 100
+        else:
+            sell_units = base_units * sell_pct / 100
+            sell_value = sell_units * px if px else None
+            sell_cost = sell_units * avg if avg else None
+        gain = sell_value - sell_cost if sell_value is not None and sell_cost is not None else None
+        stop_on = done >= (2 if k == "hr" else 3)
+        btc_close = num(fs.get("close")) if k == "btc" else None
+        peak = max(num(p.get(k + "_peak")) or 0, btc_close or 0, px or 0)
+        stop = peak * (1 - PLAN["stop_pct"][k] / 100) if stop_on and peak else None
+        ref = btc_close if btc_close else px
+        cap = PLAN["caps"][k]
+
+        def money_round(x):
+            return None if x is None else (rint(x) if x >= 100 else r2(x))
+
+        out.append({
+            "asset": a["name"], "key": k, "units": r4(units) if units else 0, "price": money_round(px),
+            "value": None if value is None else rint(value), "cash": rint(hr_cash) if k == "hr" else 0,
+            "cost": rint(cost), "avg_cost": money_round(avg),
+            "pnl_pct": r1((value / cost - 1) * 100) if cost > 0 and value is not None else None,
+            "multiple": r2(multiple), "weight": r1(weight), "target": PLAN["targets"][k], "cap": cap,
+            "gap_pts": None if weight is None else r1(weight - PLAN["targets"][k]),
+            "over_cap": cap is not None and weight is not None and weight > cap,
+            "ladder_done": done, "next_level": nxt,
+            "next_price": money_round(nxt * avg) if nxt and avg else None,
+            "next_dist_pct": r1((nxt / multiple - 1) * 100) if nxt and multiple else None,
+            "level_reached": reached,
+            "sell_units": None if sell_units is None else r4(sell_units),
+            "sell_value": None if sell_value is None else rint(sell_value),
+            "tax_nok": rint(gain * PLAN["tax_pct"] / 100 * nok) if gain is not None and gain > 0 and nok else 0,
+            "stop_on": stop_on, "stop_price": None if stop is None else rint(stop),
+            "stop_hit": stop is not None and ref is not None and ref < stop,
+        })
+    return out
+
+
+def port_sum(hold: list[dict], fs: dict | None, portfolio: dict | None) -> dict:
+    fs, p = fs or {}, portfolio or {}
+    nok = num(fs.get("usdnok"))
+    value = sum(h["value"] or 0 for h in hold)
+    cash = sum(h["cash"] or 0 for h in hold)
+    cost = sum(h["cost"] or 0 for h in hold)
+    gain = value - cost
+    pos = sum(h["value"] - h["cost"] for h in hold if h["value"] is not None and h["value"] > h["cost"])
+    return {
+        "has_portfolio": bool(portfolio) and cost > 0,
+        "value_usd": rint(value), "cash_usd": rint(cash), "cost_usd": rint(cost), "pnl_usd": rint(gain),
+        "pnl_pct": r1(gain / cost * 100) if cost > 0 else None,
+        "value_nok": rint((value + cash) * nok) if nok else None, "pnl_nok": rint(gain * nok) if nok else None,
+        "tax_all_nok": rint(pos * PLAN["tax_pct"] / 100 * nok) if nok else None, "usdnok": nok,
+        "monthly": num(p.get("monthly")) or PLAN["monthly"],
+    }
+
+
+def dca_split(hold: list[dict], portfolio: dict | None) -> list[dict]:
+    """Part 4: default split by target weights; an asset 5+ points under target takes the whole payment.
+    The high-risk sleeve is outside that exception (engineering rule 3 fixes its share on purpose)."""
+    p = portfolio or {}
+    monthly = num(p.get("monthly")) or PLAN["monthly"]
+    tranche = num(p.get("tranche")) or PLAN["tranche"]
+    total = sum((h["value"] or 0) + (h["cash"] or 0) for h in hold)
+    under = sorted((h for h in hold if total > 0 and h["key"] != "hr" and h["gap_pts"] is not None
+                    and h["gap_pts"] <= -PLAN["rebalance_pts"]), key=lambda h: h["gap_pts"])
+    pick = under[0] if under else None
+    hr_cash = num(p.get("hr_cash")) or 0
+    out = []
+    for a in ASSETS:
+        default = monthly * PLAN["targets"][a["k"]] / 100
+        amount = (monthly if pick["key"] == a["k"] else 0) if pick else default
+        note = ""
+        if a["k"] == "hr":
+            note = "بلغ النقد 150$: اشترِ الخانة دفعة واحدة" if hr_cash + amount >= PLAN["hr_buy_at"] else "يُحفظ نقداً بالكرونة"
+        rule = ("استثناء الـ5 نقاط: الدفعة كاملة" if pick["key"] == a["k"] else "") if pick else "التوزيع الافتراضي"
+        out.append({"asset": a["name"], "key": a["k"], "amount": r2(amount),
+                    "tranche_amount": r2(tranche * PLAN["targets"][a["k"]] / 100), "rule": rule, "note": note})
+    return out
+
+
+# ------------------------------------------------------------------ the rules
+TRANCHE_TEXT = {
+    "complete": "اكتملت الدفعات المشروطة",
+    "deadline": "انتهت مهلة 18 شهراً: الباقي يُضخ شراءً دورياً على 6 أشهر",
+    "thesis": "موقوفة: موت الفرضية يلغي الشراء",
+    "gates": "موقوفة: بوابة من بوابات البقاء غير محققة",
+    "no_signal": "بانتظار الإشارة (شرطان من ثلاثة)",
+    "wait_gap": "الإشارة قائمة، لكن لم تمر 30 يوماً على الدفعة السابقة",
+    "due": "مستحقة الآن حسب قاعدتك",
+}
+
+
+def rules(fs: dict | None, stables: dict | None, portfolio: dict | None, hold: list[dict],
+          prices: dict, now: datetime | None = None) -> dict | None:
+    """Conditions A/B/C, tranches, kill switches and the freeze, then the top rule by the priority order."""
+    if not fs:
+        return None
+    st, p = stables or {}, portfolio or None
+    today = _today(now)
+    a_met = fs["fng"] is not None and fs["fng"] < PLAN["fng_max"] and fs["fng_streak"] >= PLAN["fng_days"]
+    b_met = fs["mvrv"] is not None and fs["mvrv"] <= PLAN["mvrv_max"]
+    c_met = fs["drop_pct"] is not None and fs["drop_pct"] <= -PLAN["drop_pct"]
+    count = sum((a_met, b_met, c_met))
+    signal = count >= 2
+    gates = [boolish(p.get(f"g{i}")) for i in range(1, 6)] if p else None
+    gates_ok = all(gates) if gates is not None else None
+    done = (num(p.get("tranches_done")) or 0) if p else 0
+    total = (num(p.get("tranches_total")) or PLAN["tranches"]) if p else PLAN["tranches"]
+    size = (num(p.get("tranche")) or PLAN["tranche"]) if p else PLAN["tranche"]
+    last_t = str(p.get("last_tranche")) if p and is_day(str(p.get("last_tranche") or "")) else None
+    next_ok = add_days(last_t, PLAN["tranche_gap_days"]) if last_t else today
+    start = str(p.get("start_date")) if p and is_day(str(p.get("start_date") or "")) else None
+    deadline = add_months(start, PLAN["deadline_months"]) if start else None
+    t1 = fs["mvrv_low_months"] >= PLAN["thesis_months"]
+    t2 = st.get("change_180d_pct") is not None and st["change_180d_pct"] <= PLAN["thesis_stable_pct"]
+    t3 = fs["etf_neg_months"] >= PLAN["thesis_etf_months"]
+    thesis = t1 and t2 and t3
+
+    frz = None
+    if (fs["day_change_pct"] is not None and fs["day_change_pct"] <= -PLAN["freeze_pct"]
+            and fs["close_date"] and today <= add_days(fs["close_date"], 1)):
+        frz = "BTC"
+    for a in ASSETS:
+        if frz or not a["id"]:
+            continue
+        c = prices.get(a["id"]) or {}
+        if c.get("change_24h") is not None and c["change_24h"] <= -PLAN["freeze_pct"]:
+            frz = a["name"]
+
+    if done >= total:
+        tranche = "complete"
+    elif deadline and today > deadline:
+        tranche = "deadline"
+    elif thesis:
+        tranche = "thesis"
+    elif gates_ok is False:
+        tranche = "gates"
+    elif not signal:
+        tranche = "no_signal"
+    elif today < next_ok:
+        tranche = "wait_gap"
+    else:
+        tranche = "due"
+
+    reach = [h for h in hold if h["level_reached"]]
+    hit = [h for h in hold if h["stop_hit"]]
+    over = [h for h in hold if h["over_cap"]]
+    if gates_ok is False:
+        key, title, tone = "gates", "أوقف كل شراء جديد", "bad"
+        text = "بوابة من بوابات البقاء غير محققة (الإيقاف الشخصي). إذا احتجت المال، يُباع بالترتيب: عالية المخاطر، ثم SOL، ثم LINK، ثم ETH، ثم BTC."
+    elif thesis:
+        key, title, tone = "thesis", "موت الفرضية: خروج كامل", "bad"
+        text = "الشروط الثلاثة لموت الفرضية مجتمعة. قاعدتك: تصفية المحفظة على 4 دفعات أسبوعية، لا بضغطة واحدة."
+    elif frz:
+        key, title, tone = "freeze", "تجميد 24 ساعة", "warn"
+        text = f"هبط {frz} بنسبة 15% أو أكثر في يوم. ممنوع أي بيع غير مجدول 24 ساعة، والشراء الدوري المجدول يستمر."
+    elif hit:
+        key, tone = "stop", "warn"
+        title = "الوقف المتحرك: " + "، ".join(h["asset"] for h in hit)
+        text = "أغلق السعر تحت مستوى الوقف. قاعدتك: يُباع الباقي من هذا الأصل، وتُنقل 22% من الربح المحقق إلى حساب الضرائب."
+    elif reach:
+        key, tone = "ladder", "warn"
+        title = "مستوى خروج متدرج: " + "، ".join(f"{h['asset']} ×{h['next_level']}" for h in reach)
+        text = "بلغ السعر مستوى في سلم الخروج. قاعدتك: يُباع 20% من الوحدات (50% لخانة عالية المخاطر عند 2x)، والحصيلة إلى الكرونة، و22% من الربح لحساب الضرائب."
+    elif over:
+        key, tone = "cap", "warn"
+        title = "تجاوز سقف: " + "، ".join(h["asset"] for h in over)
+        text = "في المراجعة الربعية يُباع الفائض حتى يعود الأصل لوزنه المستهدف، والحصيلة إلى BTC. هذا حدث ضريبي، فسجّله."
+    elif tranche == "due":
+        key, tone = "tranche", "good"
+        title = f"الدفعة المشروطة رقم {done + 1:g} مستحقة"
+        text = (f"تحقق {count} من 3 شروط للاستسلام. قاعدتك: دفعة بقيمة {size:g} دولار موزعة حسب الأوزان مع تفضيل "
+                "الأبعد تحت وزنه، بعد التأكد من البوابات الخمس وكتابتها في سجل القرارات.")
+        if gates_ok is None:
+            text += " لم تُدخل بواباتك بعد في قسم محفظتي، فتأكد منها أولاً."
+    elif tranche == "deadline":
+        key, title, tone = "deadline", "انتهت مهلة الانتظار", "mid"
+        text = "لم تتحقق الإشارة خلال 18 شهراً. قاعدتك: يُضخ المبلغ المتبقي شراءً دورياً على 6 أشهر."
+    else:
+        key, title, tone = "dca", "الشراء الدوري فقط", "mid"
+        text = "لا قاعدة أعلى مفعّلة. الشراء الدوري يستمر في موعده بغض النظر عن السعر أو الأخبار."
+
+    sol_days = (date.fromisoformat(PLAN["sol_review"]) - date.fromisoformat(today)).days
+    b_price = f"${fs['b_trigger_price']:,}" if fs.get("b_trigger_price") else "—"
+    return {
+        "a_met": a_met, "b_met": b_met, "c_met": c_met, "signals": count, "signal_on": signal,
+        "a_text": "لا بيانات" if fs["fng"] is None else f"القراءة {fs['fng']:g}، تحت 15 منذ {fs['fng_streak']} يوماً متتالياً",
+        "b_text": "لا بيانات" if fs["mvrv"] is None else f"MVRV {fs['mvrv']:.2f}، يتحقق عند {b_price}",
+        "c_text": "لا بيانات" if fs["drop_pct"] is None else f"الإغلاق أقل بـ{abs(fs['drop_pct']):.1f}% من أعلى إغلاق خلال 90 يوماً",
+        "gates_ok": gates_ok, "gates_known": gates is not None, "gates_count": sum(gates) if gates is not None else None,
+        "tranche_state": tranche, "tranche_text": TRANCHE_TEXT[tranche],
+        "tranches_done": done, "tranches_total": total, "tranche_size": size,
+        "next_tranche_date": None if done >= total else next_ok, "last_tranche": last_t,
+        "start_date": start, "deadline_date": deadline,
+        "thesis_1": t1, "thesis_2": t2, "thesis_3": t3, "thesis_on": thesis, "thesis_count": sum((t1, t2, t3)),
+        "freeze_on": bool(frz), "freeze_asset": frz or "",
+        "action_key": key, "action_title": title, "action_text": text, "tone": tone,
+        "sol_review_days": sol_days, "as_of": fs["close_date"],
+    }
+
+
+def levels(btc: dict, fs: dict | None, hold: list[dict]) -> list[dict]:
+    """Every BTC price where one of the rules (or a key indicator) changes, highest first."""
+    fs = fs or {}
+    b = next((h for h in hold if h["key"] == "btc"), {})
+    now = btc.get("price") or fs.get("close")
+    if not now:
+        return []
+    avg = b.get("avg_cost")
+    items = [
+        ("now", "السعر الآن", now, "now"),
+        ("l5", "سلم الخروج 5x من متوسط تكلفتك", avg * 5 if avg else None, "sell"),
+        ("l3", "سلم الخروج 3x (استرداد رأس المال كاملاً)", avg * 3 if avg else None, "sell"),
+        ("l2", "سلم الخروج 2x", avg * 2 if avg else None, "sell"),
+        ("stop", "الوقف المتحرك", b.get("stop_price"), "sell"),
+        ("cost", "متوسط تكلفتك", avg, "info"),
+        ("hi90", "أعلى إغلاق خلال 90 يوماً", fs.get("hi90"), "info"),
+        ("ma200", "متوسط 200 يوم", btc.get("ma200"), "info"),
+        ("rp", "السعر المحقق (MVRV = 1)", fs.get("realized_price"), "info"),
+        ("c", "الشرط ج: هبوط 25% من قمة 90 يوماً", fs.get("c_trigger_price"), "buy"),
+        ("b", "الشرط ب: MVRV = 0.80", fs.get("b_trigger_price"), "buy"),
+        ("ma200w", "متوسط 200 أسبوع", btc.get("ma200w"), "info"),
+        ("thesis", "خط موت الفرضية (0.70 × السعر المحقق)", fs.get("thesis_price"), "kill"),
+    ]
+    out = [{"key": k, "label": label, "kind": kind, "price": rint(price),
+            "dist_pct": 0 if k == "now" else r1((price / now - 1) * 100), "above": price > now}
+           for k, label, price, kind in items if price is not None and math.isfinite(price) and price > 0]
+    out.sort(key=lambda x: (-x["price"], 0 if x["key"] == "now" else 1))
+    return out
+
+
+def evaluate(feed, months, stables, portfolio, prices, btc, now=None) -> dict:
+    """Run everything once; the UI reads this dict."""
+    fs = feed_stats(feed, months, now)
+    hold = holdings(portfolio, prices, fs)
+    return {
+        "feed": fs, "holdings": hold, "summary": port_sum(hold, fs, portfolio),
+        "dca": dca_split(hold, portfolio), "rules": rules(fs, stables, portfolio, hold, prices, now),
+        "levels": levels(btc, fs, hold),
+    }
+'''
+
+# ======================================================================
+# radar/feed.py
+# ======================================================================
+_SOURCES['feed'] = r'''"""Turn the fetched sources into the daily rows the constitution engine (v51.py) reads.
+
+The Claude version of the radar stores the same rows in its database; here they are
+rebuilt from live sources on every refresh.
+"""
+from __future__ import annotations
+
+from datetime import date, timedelta
+
+from .cache import Fetched
+
+
+def _payload(data: dict, key: str):
+    fetched: Fetched | None = data.get(key)
+    return fetched.payload if fetched is not None and fetched.ok and fetched.payload else None
+
+
+def daily_rows(data: dict) -> list[dict]:
+    rows: dict[str, dict] = {}
+
+    def put(day: str, field: str, value):
+        if value is None:
+            return
+        rows.setdefault(day, {"date": day})[field] = value
+
+    for day, close, mvrv in _payload(data, "btc_daily") or []:
+        put(day, "close", close)
+        put(day, "mvrv", mvrv)
+    for day, value in _payload(data, "fng_hist") or []:
+        put(day, "fng", value)
+    for day, usd in _payload(data, "etf") or []:
+        put(day, "etf_musd", round(float(usd) / 1e6, 1))
+    for key, field in (("fedfunds", "dff"), ("us10y", "dgs10"), ("real10y", "dfii10"), ("hy", "hy"),
+                       ("dxy", "dxy"), ("usdnok", "usdnok")):
+        for day, value in _payload(data, key) or []:
+            put(day, field, value)
+    return [rows[d] for d in sorted(rows)]
+
+
+def cpi_months(data: dict) -> list[dict]:
+    series = {day[:7]: float(v) for day, v in (_payload(data, "cpi") or [])}
+    out = []
+    for month in sorted(series):
+        y, m = month.split("-")
+        prev = f"{int(y) - 1}-{m}"
+        row = {"month": month, "cpi": series[month]}
+        if prev in series:
+            row["cpi_yoy"] = round((series[month] / series[prev] - 1) * 100, 2)
+        out.append(row)
+    return out
+
+
+def stablecoins(data: dict) -> dict:
+    """Total stablecoin supply (DefiLlama) now and its change over 30 and 180 days."""
+    series = _payload(data, "stables") or []
+    if not series:
+        return {}
+    last_day, last_value = series[-1]
+
+    def at(days):
+        cutoff = (date.fromisoformat(last_day) - timedelta(days=days)).isoformat()
+        older = [v for d, v in series if d <= cutoff]
+        return older[-1] if older else None
+
+    def pct(days):
+        then = at(days)
+        return round((last_value / then - 1) * 100, 1) if then else None
+
+    return {"supply_bn": round(last_value / 1e9, 1), "change_30d_pct": pct(30), "change_180d_pct": pct(180),
+            "date": last_day}
+
+
+def prices(data: dict) -> dict:
+    coins = dict(_payload(data, "coins") or {})
+    spot = _payload(data, "btc_spot")
+    if spot and "bitcoin" not in coins:
+        coins["bitcoin"] = {"price": spot.get("price"), "change_24h": spot.get("change_24h")}
+    return coins
+'''
+
+# ======================================================================
+# radar/ui_v51.py
+# ======================================================================
+_SOURCES['ui_v51'] = r'''"""HTML blocks for the constitution V5.1 tabs: today's rule, kill switches, buys, portfolio, price map.
+
+Same rules as v51.py; every block returns one HTML string without blank lines.
+"""
+from __future__ import annotations
+
+from html import escape
+
+CSS = """<style>
+.rr-tone-good{--tone:var(--go)}.rr-tone-mid{--tone:var(--steady)}.rr-tone-warn{--tone:var(--warn)}.rr-tone-bad{--tone:var(--stop)}
+.rr-rule{position:relative;border-radius:20px;padding:24px 26px;margin:10px 0 16px;background:radial-gradient(120% 140% at 100% 0%,color-mix(in srgb,var(--tone) 16%,transparent) 0%,var(--panel) 55%);border:1px solid color-mix(in srgb,var(--tone) 55%,var(--line))}
+.rr-rule .t{font-size:clamp(26px,4.2vw,44px);font-weight:700;line-height:1.15;color:var(--tone);margin-top:4px}
+.rr-rule p.x{font-size:16.5px;line-height:1.75;margin:10px 0 0;color:var(--ink)}
+.rr-two{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:14px}
+.rr-cond{display:grid;gap:12px;margin-top:10px}
+.rr-cond>div{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 10px;align-items:start;padding-bottom:12px;border-bottom:1px solid var(--line)}
+.rr-cond>div:last-child{border:0;padding:0}
+.rr-cond small{grid-column:1/-1;color:var(--muted);font-size:13px}
+.rr-yes{display:inline-block;border-radius:999px;padding:3px 12px;font-size:13px;font-weight:700;white-space:nowrap}
+.rr-yes.on{background:color-mix(in srgb,var(--go) 22%,transparent);color:var(--go)}
+.rr-yes.bad{background:color-mix(in srgb,var(--stop) 22%,transparent);color:var(--stop)}
+.rr-yes.off{background:#1B2631;color:var(--muted)}
+.rr-sw{display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:12px;margin-top:10px}
+.rr-sw>div{background:var(--panel2);border:1px solid var(--line);border-radius:14px;padding:14px;display:grid;gap:8px;align-content:start}
+.rr-sw .h{display:flex;justify-content:space-between;align-items:center;gap:8px}
+.rr-sw small{color:var(--muted);font-size:12.5px;line-height:1.6}
+.rr-sub{display:flex;justify-content:space-between;gap:8px;font-size:13px;align-items:center}
+.rr-t2{width:100%;border-collapse:collapse;font-size:14px}
+.rr-t2 th{color:var(--muted);font-weight:500;font-size:12.5px;text-align:right;padding:10px 6px;border-bottom:1px solid var(--line)}
+.rr-t2 td{padding:10px 6px;border-bottom:1px solid #16202B;vertical-align:top}
+.rr-t2 td small{display:block;color:var(--muted);font-size:11.5px;margin-top:2px}
+.rr-t2 td.warn{box-shadow:inset 0 -3px 0 var(--warn)}.rr-t2 td.bad{box-shadow:inset 0 -3px 0 var(--stop)}
+.rr-kpi b span.num{display:inline;color:inherit;font-size:inherit}
+.rr-t2 td small .num{display:inline}
+.rr-lv{list-style:none;margin:10px 0 0;padding:0}
+.rr-lv li{display:grid;grid-template-columns:104px minmax(0,1fr) 70px;gap:10px;align-items:center;padding:10px 12px;border-bottom:1px solid #16202B;border-inline-start:4px solid transparent}
+.rr-lv li.sell{border-inline-start-color:var(--warn)}.rr-lv li.buy{border-inline-start-color:var(--go)}.rr-lv li.kill{border-inline-start-color:var(--stop)}
+.rr-lv li.now{background:var(--panel2);border:2px solid var(--ink);border-radius:12px;font-weight:700}
+.rr-lv li span:last-child{text-align:left;color:var(--muted)}
+@media (max-width:640px){.rr-rule{padding:18px}.rr-t2{font-size:13px}.rr-t2 td,.rr-t2 th{padding:8px 3px}.rr-lv li{grid-template-columns:88px minmax(0,1fr) 58px;padding:9px 6px}}
+</style>"""
+
+
+def _usd(x) -> str:
+    if x is None:
+        return "—"
+    body = f"${abs(x):,.0f}" if abs(x) >= 100 else f"${abs(x):,.2f}"
+    return ("−" if x < 0 else "") + body
+
+
+def _n(text) -> str:
+    return f'<span class="num">{escape(str(text))}</span>'
+
+
+def _pct(x, signed=True, d=1) -> str:
+    if x is None:
+        return "—"
+    return f"{x:+.{d}f}%" if signed else f"{x:.{d}f}%"
+
+
+def _yes(value, yes="متحقق", no="غير متحقق", bad=False) -> str:
+    if value is None:
+        return '<span class="rr-yes off">غير معروف</span>'
+    cls = ("bad" if bad else "on") if value else "off"
+    return f'<span class="rr-yes {cls}">{yes if value else no}</span>'
+
+
+def _j(*parts) -> str:
+    return "".join(p for p in parts if p)
+
+
+# ------------------------------------------------------------------ today
+def rule_card(ru: dict | None, fs: dict | None, price) -> str:
+    if not ru or not fs:
+        return ('<div class="rr rr-rule rr-tone-mid"><div class="rr-eyebrow">دستورك V5.1</div>'
+                '<div class="t">البيانات اليومية غير متاحة الآن</div>'
+                '<p class="x">لا يمكن تقييم الشروط أ وب وج بدون إغلاق Coin Metrics والخوف والطمع. جرّب «تحديث الآن».</p></div>')
+    facts = [
+        ("الدفعات المشروطة المنفذة", _n(format(ru["tranches_done"], "g")) + " من " + _n(format(ru["tranches_total"], "g"))),
+        ("حالة الدفعة التالية", escape(ru["tranche_text"])),
+        ("أقرب موعد للدفعة التالية", _n(ru["next_tranche_date"] or "—")),
+        ("المهلة القصوى (18 شهراً)", _n(ru["deadline_date"] or "أدخل تاريخ البدء")),
+    ]
+    kpi = "".join(f'<div class="rr-kpi"><span>{escape(a)}</span><b style="font-size:16px">{b}</b></div>' for a, b in facts)
+    return _j(
+        f'<section class="rr rr-rule rr-tone-{ru["tone"]}">',
+        '<div class="rr-eyebrow">أعلى قاعدة مفعّلة الآن حسب تسلسل الأولويات (الجزء السابع)</div>',
+        f'<div class="t">{escape(ru["action_title"])}</div>',
+        f'<p class="x">{escape(ru["action_text"])}</p>',
+        f'<p class="x" style="color:var(--muted);font-size:14px">أغلق البيتكوين عند {_n(_usd(fs["close"]))} يوم {_n(fs["close_date"])} '
+        f'(Coin Metrics). السعر الآن {_n(_usd(price))}. شروط الاستسلام المتحققة: {_n(ru["signals"])} من 3.</p>',
+        f'<div class="rr-kpis">{kpi}</div></section>',
+    )
+
+
+def conditions_card(ru: dict | None) -> str:
+    if not ru:
+        return ""
+    rows = [
+        ("أ - الخوف: المؤشر تحت 15 لسبعة أيام متتالية", ru["a_met"], ru["a_text"]),
+        ("ب - التكلفة: MVRV ≤ 0.80", ru["b_met"], ru["b_text"]),
+        ("ج - الهبوط: 25% تحت أعلى إغلاق خلال 90 يوماً", ru["c_met"], ru["c_text"]),
+    ]
+    body = "".join(f"<div><b>{escape(t)}</b>{_yes(v)}<small>{escape(x)}</small></div>" for t, v, x in rows)
+    return _j('<div class="rr rr-card"><h3>إشارة الاستسلام</h3>',
+              '<p class="cap">تتحقق باجتماع شرطين من ثلاثة على الإغلاق اليومي.</p>',
+              f'<div class="rr-cond">{body}</div></div>')
+
+
+def switches_card(ru: dict | None, fs: dict | None, stables: dict) -> str:
+    if not ru or not fs:
+        return ""
+    parts = []
+    for i in (1, 2, 3):
+        label, value = fs.get("etf_m%d_label" % i), fs.get("etf_m%d" % i)
+        parts.append(_n(label or "—") + " " + _n("—" if value is None else "%+.2fB$" % value))
+    months = " · ".join(parts)
+    gates = ("لم تُدخل بعد" if not ru["gates_known"] else f'{_n(ru["gates_count"])} من 5')
+    return _j(
+        '<div class="rr rr-card"><h3>البوابات ومفاتيح الإيقاف والتجميد</h3><div class="rr-sw">',
+        f'<div><div class="h"><b>بوابات البقاء الخمس</b>{_yes(ru["gates_ok"], "محققة", "مكسورة")}</div>'
+        f'<small>المحقق: {gates}. تُعدّل في تبويب «محفظتي». انكسار أي بوابة يوقف كل شراء جديد.</small></div>',
+        f'<div><div class="h"><b>أ: موت الفرضية</b>{_yes(ru["thesis_on"], "مفعّل", "غير مفعّل", bad=True)}</div>'
+        f'<div class="rr-sub"><span>إغلاقات شهرية تحت 0.70 × السعر المحقق: {_n(fs["mvrv_low_months"])} من 6</span>{_yes(ru["thesis_1"], bad=True)}</div>'
+        f'<div class="rr-sub"><span>العملات المستقرة خلال 180 يوماً: {_n(_pct(stables.get("change_180d_pct")))} (يلزم {_n("−15%")})</span>{_yes(ru["thesis_2"], bad=True)}</div>'
+        f'<div class="rr-sub"><span>أشهر متتالية بخروج من صناديق BTC: {_n(fs["etf_neg_months"])} من 3</span>{_yes(ru["thesis_3"], bad=True)}</div>'
+        f'<small>آخر ثلاثة أشهر: {months}. خط السعر: {_n(_usd(fs.get("thesis_price")))}.</small></div>',
+        f'<div><div class="h"><b>تجميد 24 ساعة</b>{_yes(ru["freeze_on"], "مفعّل", "غير مفعّل", bad=True)}</div>'
+        f'<small>آخر إغلاق مقابل الذي قبله: {_n(_pct(fs.get("day_change_pct")))}. يتفعّل عند −15% أو أكثر. للعملات الأخرى يُستخدم تغير 24 ساعة.</small></div>',
+        '<div><div class="h"><b>ب: إيقاف أصل واحد</b><span class="rr-yes off">تحقق يدوي</span></div>'
+        '<small>توقف شبكة أكثر من 24 ساعة، أو ثغرة في البروتوكول نفسه، أو حظر في أوروبا، أو لـ LINK إلغاء شراكة DTCC. راجعها أسبوعياً.</small></div>',
+        f'<div><div class="h"><b>ج: نقطة مراجعة SOL</b><span class="rr-yes off">يونيو 2027</span></div>'
+        f'<small>باقٍ {_n(ru["sol_review_days"])} يوماً: إيرادات تطبيقات سولانا تحت 91 مليون دولار مع خروج من صناديق SOL يعني تخفيض وزنها إلى 5%.</small></div>',
+        "</div></div>",
+    )
+
+
+def buy_card(dca: list[dict]) -> str:
+    rows = "".join(
+        f'<tr><td><b>{escape(r["asset"])}</b></td><td>{_n(_usd(r["amount"]))}</td><td>{_n(_usd(r["tranche_amount"]))}</td>'
+        f'<td>{escape(". ".join(x for x in (r["rule"], r["note"]) if x))}</td></tr>' for r in dca)
+    return _j('<div class="rr rr-card"><h3>مبالغ الشراء حسب الدستور</h3>',
+              '<p class="cap">الشراء الدوري يستمر في موعده حتى في الانهيارات. الدفعة المشروطة تُصرف فقط عندما تقول البطاقة أعلاه إنها مستحقة.</p>',
+              '<div style="overflow-x:auto"><table class="rr-t2"><thead><tr><th>الأصل</th><th>الشراء الدوري هذا الشهر</th><th>الدفعة المشروطة</th><th>القاعدة</th></tr></thead>',
+              f"<tbody>{rows}</tbody></table></div></div>")
+
+
+# ------------------------------------------------------------------ portfolio
+def portfolio_card(summary: dict, hold: list[dict], fs: dict | None, has_portfolio: bool) -> str:
+    nok = summary.get("usdnok")
+    kpis = [
+        ("قيمة المحفظة", _usd(summary["value_usd"])),
+        ("ربح أو خسارة غير محققة", f'{_usd(summary["pnl_usd"])} ({_pct(summary["pnl_pct"])})'),
+        ("القيمة بالكرونة", "—" if summary["value_nok"] is None else f'{summary["value_nok"]:,} kr'),
+        ("ضريبة 22% لو بِعت كل الرابح اليوم", "—" if summary["tax_all_nok"] is None else f'{summary["tax_all_nok"]:,} kr'),
+    ]
+    kpi = "".join(f'<div class="rr-kpi"><span>{escape(a)}</span><b class="num" style="font-size:20px">{escape(b)}</b></div>' for a, b in kpis)
+    rows = []
+    for h in hold:
+        sub = (("نقد متراكم " + _n(_usd(h["cash"]))) if h["cash"] else "قيمة تُدخلها يدوياً") if h["key"] == "hr" else \
+              ((_n("%.4f" % h["units"]) + " وحدة") if h["units"] else "لا وحدات بعد")
+        wcls = "bad" if h["over_cap"] else ("warn" if h["gap_pts"] is not None and h["gap_pts"] <= -5 else "")
+        target = "هدف " + _n("%g%%" % h["target"]) + (" · سقف " + _n("%g%%" % h["cap"]) if h["cap"] else "")
+        if h["next_level"] is None:
+            lvl, lcls = "اكتمل السلم", ""
+        elif h["multiple"] is None:
+            lvl, lcls = "—", ""
+        else:
+            price = (" عند " + _n(_usd(h["next_price"]))) if h["next_price"] is not None else ""
+            state = "بلغ المستوى" if h["level_reached"] else "يبعد " + _n("%+.1f%%" % h["next_dist_pct"])
+            lvl, lcls = f'{_n(str(h["next_level"]) + "x")}{price}<small>{state}</small>', "warn" if h["level_reached"] else ""
+        stop = _n(_usd(h["stop_price"])) if h["stop_on"] else "غير مفعّل"
+        weight = "—" if h["weight"] is None else "%.1f%%" % h["weight"]
+        rows.append(
+            f'<tr><td><b>{escape(h["asset"])}</b><small>{sub}</small></td>'
+            f'<td>{_n(_usd(h["value"]))}<small>{_n(_pct(h["pnl_pct"])) if h["pnl_pct"] is not None else ""}</small></td>'
+            f'<td class="{wcls}">{_n(weight)}<small>{target}</small></td>'
+            f'<td>{_n(_usd(h["avg_cost"]))}</td><td class="{lcls}">{lvl}</td>'
+            f'<td class="{"bad" if h["stop_hit"] else ""}">{stop}</td></tr>')
+    empty = "" if has_portfolio else ('<p class="rr-action" style="color:var(--warn)">لم تُدخل محفظتك بعد. '
+                                      'افتح «تعديل محفظتي وبواباتي» أدناه وأدخل الوحدات والتكلفة الإجمالية بالدولار.</p>')
+    rate = f'سعر الكرونة (البنك المركزي الأوروبي): {_n(f"{nok:.4f}")} كرونة للدولار.' if nok else ""
+    return _j('<div class="rr rr-card"><h3>محفظتي</h3>', empty, f'<div class="rr-kpis">{kpi}</div>',
+              '<div style="overflow-x:auto;margin-top:14px"><table class="rr-t2"><thead><tr><th>الأصل</th><th>القيمة</th><th>الوزن</th>'
+              '<th>متوسط التكلفة</th><th>مستوى الخروج التالي</th><th>الوقف المتحرك</th></tr></thead>',
+              f'<tbody>{"".join(rows)}</tbody></table></div>',
+              '<p class="cap" style="margin-top:10px">الوزن من القيمة السوقية لما تملكه، وحصة عالية المخاطر تشمل نقدها. '
+              f'مستويات الخروج من متوسط تكلفتك بالدولار، والضريبة تُحسب بالكرونة وبطريقة FIFO، فالأرقام الضريبية تقريبية. {rate}</p></div>')
+
+
+# ------------------------------------------------------------------ price map
+def levels_card(rows: list[dict]) -> str:
+    if not rows:
+        return '<div class="rr rr-card"><h3>خريطة الأسعار</h3><p class="cap">السعر غير متاح الآن.</p></div>'
+    items = "".join(
+        f'<li class="{r["kind"]}"><b class="num">{_usd(r["price"])}</b><span>{escape(r["label"])}</span>'
+        f'<span class="num">{"" if r["key"] == "now" else "%+.1f%%" % r["dist_pct"]}</span></li>' for r in rows)
+    return _j('<div class="rr rr-card"><h3>خريطة أسعار البيتكوين: أين تتفعّل قواعدك</h3>',
+              '<p class="cap">كل مستوى يهم دستورك من الأعلى إلى الأدنى، والمسافة بينه وبين السعر الآن.</p>',
+              f'<ol class="rr-lv">{items}</ol>',
+              '<div class="rr-legend"><span><i style="background:var(--warn);border-radius:2px"></i>بيع حسب السلم أو الوقف</span>'
+              '<span><i style="background:var(--go);border-radius:2px"></i>شرط شراء</span>'
+              '<span><i style="background:var(--stop);border-radius:2px"></i>مفتاح إيقاف</span></div></div>')
+
+
+# ------------------------------------------------------------------ pro context
+def pro_kpis(fs: dict | None, ctx: dict, stables: dict, derivs: dict | None) -> str:
+    fs = fs or {}
+    items = [
+        ("MVRV (Coin Metrics)", "—" if fs.get("mvrv") is None else f'{fs["mvrv"]:.2f}'),
+        ("السعر المحقق", _usd(fs.get("realized_price"))),
+        ("الخوف والطمع", "—" if fs.get("fng") is None else f'{fs["fng"]:g}'),
+        ("تدفقات ETF (30 جلسة)", "—" if fs.get("etf_30_bn") is None else f'{fs["etf_30_bn"]:+.2f}B$'),
+        ("التقلب السنوي (30 يوماً)", _pct(fs.get("vol30_pct"), signed=False)),
+        ("الاتجاه (50 مقابل 200 يوم)", "—" if not (ctx.get("ma50") and ctx.get("ma200d")) else
+         ("تقاطع ذهبي" if ctx["ma50"] > ctx["ma200d"] else "تقاطع الموت")),
+        ("العملات المستقرة", "—" if stables.get("supply_bn") is None else f'${stables["supply_bn"]:,.1f}B'),
+        ("تمويل العقود الدائمة (OKX، سنوياً)", "—" if not derivs else f'{derivs["funding_annual_pct"]:+.1f}%'),
+    ]
+    kpi = "".join(f'<div class="rr-kpi"><span>{escape(a)}</span><b class="num" style="font-size:20px">{escape(b)}</b></div>' for a, b in items)
+    return _j('<div class="rr rr-card"><h3>مؤشرات المحترفين</h3>',
+              '<p class="cap">التقييم على السلسلة، والسيولة والفائدة، والتدفقات، والرافعة، والمزاج. '
+              'الجزء العاشر من دستورك يجعلها للمعلومة فقط: لا تطلق أي بيع، والقرار للقواعد في تبويب «اليوم».</p>',
+              f'<div class="rr-kpis">{kpi}</div></div>')
+
+
+def feed_sources(fs: dict | None, data: dict) -> str:
+    fs = fs or {}
+    labels = [("btc_daily", "الإغلاق اليومي وMVRV", fs.get("mvrv_date")), ("fng_hist", "الخوف والطمع", fs.get("fng_date")),
+              ("etf", "تدفقات صناديق BTC", None), ("fedfunds", "الفائدة الأمريكية", fs.get("dff_date")),
+              ("us10y", "عائد 10 سنوات", fs.get("us10y_date")), ("hy", "فارق السندات عالية المخاطر", fs.get("hy_date")),
+              ("cpi", "التضخم", fs.get("cpi_month")), ("usdnok", "الدولار مقابل الكرونة", fs.get("usdnok_date")),
+              ("stables", "العملات المستقرة", None), ("coins", "أسعار محفظتك", None)]
+    status_ar = {"live": "مباشر", "cached": "مخزّن", "unavailable": "غير متاح"}
+    rows = []
+    for key, label, day in labels:
+        f = data.get(key)
+        status = f.status if f else "unavailable"
+        rows.append(f'<tr><td>{escape(label)}</td><td><span class="en" style="font-size:12.5px">{escape(f.source if f else "—")}</span></td>'
+                    f'<td>{_n(day or "—")}</td><td><span class="rr-badge {status}">{status_ar.get(status, status)}</span></td></tr>')
+    return _j('<div class="rr rr-card"><h3>مصادر قواعد الدستور</h3>',
+              '<p class="cap">إذا كان مصدر «مخزّناً» أو «غير متاح»، فالقاعدة التي تعتمد عليه محسوبة على آخر قيمة ناجحة: تحقق منها قبل أي دفعة.</p>',
+              '<div style="overflow-x:auto"><table class="rr-t2"><thead><tr><th>البيانات</th><th>المصدر</th><th>آخر قراءة</th><th>الحالة</th></tr></thead>',
+              f'<tbody>{"".join(rows)}</tbody></table></div></div>')
 '''
 
 
@@ -1624,14 +2623,15 @@ _load_radar()
 # ======================================================================
 # app.py
 # ======================================================================
+
 import os
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
 import pandas as pd
 import streamlit as st
 
 st.set_page_config(
-    page_title="رادار دورة البيتكوين · Bitcoin Cycle Radar",
+    page_title="رادار دورة البيتكوين PRO · Bitcoin Cycle Radar",
     page_icon="₿",
     layout="wide",
     initial_sidebar_state="collapsed",
@@ -1645,13 +2645,17 @@ try:
 except Exception:  # noqa: BLE001 - no secrets file is fine
     pass
 
-from radar import config, ui  # noqa: E402
+from radar import config, feed, ui, ui_v51, v51  # noqa: E402
 from radar.cache import DiskCache  # noqa: E402
 from radar.collect import collect_all  # noqa: E402
 from radar.engine import MATRIX, cycle_phase, decide  # noqa: E402
 from radar.metrics import build_metrics  # noqa: E402
 
 UTC = timezone.utc
+DARK = dict(template="plotly_dark", paper_bgcolor="#0D131A", plot_bgcolor="#0D131A",
+            font=dict(family="IBM Plex Sans Arabic, sans-serif", color="#F3F6F9"),
+            margin=dict(l=12, r=12, t=56, b=12), hovermode="x unified",
+            legend=dict(orientation="h", x=1, xanchor="right", y=1.0, yanchor="bottom", bgcolor="rgba(0,0,0,0)"))
 
 
 @st.cache_resource
@@ -1663,6 +2667,18 @@ def html(block: str) -> None:
     st.markdown(block, unsafe_allow_html=True)
 
 
+def show(fig) -> None:
+    try:
+        st.plotly_chart(fig, width="stretch", config={"displayModeBar": False})
+    except TypeError:  # older Streamlit
+        st.plotly_chart(fig, use_container_width=True, config={"displayModeBar": False})
+
+
+def _title(text: str) -> dict:
+    return dict(text=text, x=1, xanchor="right", font=dict(size=16, color="#F3F6F9"))
+
+
+# ------------------------------------------------------------------ charts
 def price_chart(ctx: dict) -> None:
     hist: pd.Series | None = ctx.get("history")
     if hist is None or len(hist) < 30:
@@ -1673,42 +2689,156 @@ def price_chart(ctx: dict) -> None:
     ma200d = hist.rolling(200).mean()
     weekly = hist.resample("W-SUN").last()
     ma200w = weekly.rolling(200).mean().reindex(hist.index, method="ffill")
-
     fig = go.Figure()
     fig.add_trace(go.Scatter(x=hist.index, y=hist.values, name="السعر", mode="lines",
-                             line=dict(color="#F3F6F9", width=1.7),
-                             hovertemplate="$%{y:,.0f}<extra>السعر</extra>"))
+                             line=dict(color="#F3F6F9", width=1.7), hovertemplate="$%{y:,.0f}<extra>السعر</extra>"))
     fig.add_trace(go.Scatter(x=hist.index, y=ma200d.values, name="متوسط 200 يوم", mode="lines",
-                             line=dict(color="#4DA3FF", width=1.5, dash="dot"),
-                             hovertemplate="$%{y:,.0f}<extra>200 يوم</extra>"))
+                             line=dict(color="#4DA3FF", width=1.5, dash="dot"), hovertemplate="$%{y:,.0f}<extra>200 يوم</extra>"))
     fig.add_trace(go.Scatter(x=hist.index, y=ma200w.values, name="متوسط 200 أسبوع", mode="lines",
-                             line=dict(color="#2BD67B", width=2.4),
-                             hovertemplate="$%{y:,.0f}<extra>200 أسبوع</extra>"))
+                             line=dict(color="#2BD67B", width=2.4), hovertemplate="$%{y:,.0f}<extra>200 أسبوع</extra>"))
     start = hist.index[0]
     for stamp in config.KNOWN_HALVINGS.values():
         day = pd.Timestamp(stamp[:10])
         if day >= start:
             fig.add_vline(x=day, line=dict(color="#FFB020", width=1, dash="dash"))
-            fig.add_annotation(x=day, y=1.02, yref="paper", text="تنصيف", showarrow=False,
-                               font=dict(color="#FFB020", size=12))
-    fig.update_layout(
-        template="plotly_dark", height=430, hovermode="x unified",
-        paper_bgcolor="#0D131A", plot_bgcolor="#0D131A",
-        margin=dict(l=12, r=12, t=56, b=12),
-        title=dict(text="سعر البيتكوين مع متوسط 200 يوم و200 أسبوع (مقياس لوغاريتمي)", x=1, xanchor="right",
-                   font=dict(size=16, color="#F3F6F9")),
-        legend=dict(orientation="h", x=1, xanchor="right", y=1.0, yanchor="bottom", bgcolor="rgba(0,0,0,0)"),
-        font=dict(family="IBM Plex Sans Arabic, sans-serif", color="#F3F6F9"),
-        xaxis=dict(gridcolor="#1F2B38", showspikes=True, spikecolor="#9AA8B6"),
-        yaxis=dict(type="log", gridcolor="#1F2B38", tickprefix="$", tickformat="~s"),
-    )
+            fig.add_annotation(x=day, y=1.02, yref="paper", text="تنصيف", showarrow=False, font=dict(color="#FFB020", size=12))
+    fig.update_layout(**DARK, height=430, title=_title("سعر البيتكوين مع متوسط 200 يوم و200 أسبوع (لوغاريتمي)"),
+                      xaxis=dict(gridcolor="#1F2B38"), yaxis=dict(type="log", gridcolor="#1F2B38", tickprefix="$", tickformat="~s"))
+    show(fig)
+
+
+def realized_chart(rows: list[dict]) -> None:
+    rows = [r for r in rows if r.get("close") and r.get("mvrv")][-365:]
+    if len(rows) < 20:
+        return
+    import plotly.graph_objects as go
+
+    x = [r["date"] for r in rows]
+    rp = [r["close"] / r["mvrv"] for r in rows]
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(x=x, y=[r["close"] for r in rows], name="الإغلاق اليومي", line=dict(color="#F3F6F9", width=1.8),
+                             hovertemplate="$%{y:,.0f}<extra>الإغلاق</extra>"))
+    fig.add_trace(go.Scatter(x=x, y=rp, name="السعر المحقق (MVRV = 1)", line=dict(color="#4DA3FF", width=2),
+                             hovertemplate="$%{y:,.0f}<extra>المحقق</extra>"))
+    fig.add_trace(go.Scatter(x=x, y=[v * v51.PLAN["mvrv_max"] for v in rp], name="خط الشرط ب (0.80)",
+                             line=dict(color="#2BD67B", width=1.5, dash="dash"), hovertemplate="$%{y:,.0f}<extra>0.80</extra>"))
+    fig.add_trace(go.Scatter(x=x, y=[v * v51.PLAN["thesis_mvrv"] for v in rp], name="خط موت الفرضية (0.70)",
+                             line=dict(color="#FF5A5F", width=1.2, dash="dot"), hovertemplate="$%{y:,.0f}<extra>0.70</extra>"))
+    fig.update_layout(**DARK, height=400, title=_title("الإغلاق مقابل السعر المحقق: خطا الشرط ب وموت الفرضية"),
+                      xaxis=dict(gridcolor="#1F2B38"), yaxis=dict(gridcolor="#1F2B38", tickprefix="$", tickformat="~s"))
+    show(fig)
+
+
+def bars_chart(points: list, title: str, unit: str, line: float | None = None, scale: float = 1.0,
+               red_below: float | None = None) -> None:
+    if not points:
+        return
+    import plotly.graph_objects as go
+
+    x = [d for d, _ in points]
+    y = [v * scale for _, v in points]
+    colors = ["#FF5A5F" if red_below is not None and v < red_below else "#4DA3FF" for v in y]
+    fig = go.Figure(go.Bar(x=x, y=y, marker_color=colors, hovertemplate="%{y:,.1f}" + unit + "<extra></extra>"))
+    if line is not None:
+        fig.add_hline(y=line, line=dict(color="#FF5A5F", dash="dash"))
+    fig.update_layout(**DARK, height=300, title=_title(title), showlegend=False,
+                      xaxis=dict(gridcolor="#1F2B38"), yaxis=dict(gridcolor="#1F2B38"))
+    show(fig)
+
+
+# ------------------------------------------------------------------ portfolio (session + Secrets)
+def load_portfolio() -> dict | None:
+    if "portfolio" in st.session_state:
+        return st.session_state["portfolio"]
     try:
-        st.plotly_chart(fig, width="stretch", config={"displayModeBar": False})
-    except TypeError:  # older Streamlit
-        st.plotly_chart(fig, use_container_width=True, config={"displayModeBar": False})
+        saved = st.secrets.get("portfolio")
+    except Exception:  # noqa: BLE001 - no secrets file
+        saved = None
+    return {k: saved[k] for k in saved} if saved else None
+
+
+def _toml(p: dict) -> str:
+    lines = ["[portfolio]"]
+    for k in v51.PORTFOLIO_FIELDS:
+        v = p.get(k)
+        if v is None or v == "":
+            continue
+        if isinstance(v, bool):
+            lines.append(f"{k} = {'true' if v else 'false'}")
+        elif isinstance(v, (int, float)):
+            lines.append(f"{k} = {v:g}")
+        else:
+            lines.append(f'{k} = "{v}"')
+    return "\n".join(lines)
+
+
+def portfolio_form(current: dict | None) -> None:
+    p = dict(current or {})
+
+    def f(key, default=0.0):
+        value = v51.num(p.get(key))
+        return default if value is None else value
+
+    def d(key):
+        value = p.get(key)
+        return date.fromisoformat(value) if v51.is_day(str(value or "")) else None
+
+    with st.expander("تعديل محفظتي وبواباتي", expanded=not current):
+        with st.form("portfolio_form"):
+            st.markdown("**بوابات البقاء**")
+            gates_text = ("صفر ديون استهلاكية ولا رافعة مالية", "درع طوارئ من 3 إلى 6 أشهر في حساب منفصل",
+                          "المبلغ فائض حقيقي يمكن أن يصل إلى صفر", "دخل ثابت وتحققت من أهلية dagpenger لدى NAV",
+                          "سجل القرارات جاهز وأكتب فيه قبل كل عملية")
+            gates = [st.checkbox(f"البوابة {i}: {t}", value=v51.boolish(p.get(f"g{i}")), key=f"g{i}")
+                     for i, t in enumerate(gates_text, 1)]
+            st.markdown("**الخطة**")
+            c1, c2, c3 = st.columns(3)
+            start = c1.date_input("تاريخ بدء الدستور", value=d("start_date"))
+            monthly = c2.number_input("الشراء الدوري الشهري ($)", min_value=0.0, value=f("monthly", 175.0), step=5.0)
+            tranche = c3.number_input("قيمة الدفعة المشروطة ($)", min_value=0.0, value=f("tranche", 300.0), step=10.0)
+            c1, c2, c3 = st.columns(3)
+            total = c1.number_input("عدد الدفعات المشروطة", min_value=0, value=int(f("tranches_total", 3)), step=1)
+            done = c2.number_input("الدفعات المنفذة", min_value=0, value=int(f("tranches_done", 0)), step=1)
+            last = c3.date_input("تاريخ آخر دفعة مشروطة", value=d("last_tranche"))
+            assets = {}
+            for k, name in (("btc", "BTC"), ("eth", "ETH"), ("link", "LINK"), ("sol", "SOL")):
+                st.markdown(f"**{name}**")
+                c1, c2, c3 = st.columns(3)
+                levels = [0, 2, 3, 5]
+                assets[k] = (
+                    c1.number_input(f"عدد وحدات {name}", min_value=0.0, value=f(f"{k}_units"), step=0.0001, format="%.6f"),
+                    c2.number_input(f"التكلفة الإجمالية لـ {name} ($)", min_value=0.0, value=f(f"{k}_cost"), step=10.0),
+                    c3.selectbox(f"آخر مستوى خروج نفذته في {name}", levels, index=levels.index(int(f(f"{k}_done"))) if int(f(f"{k}_done")) in levels else 0,
+                                 format_func=lambda x: "لا شيء بعد" if x == 0 else f"{x}x"),
+                )
+            st.markdown("**خانة عالية المخاطر**")
+            c1, c2, c3, c4 = st.columns(4)
+            hr_value = c1.number_input("قيمتها الحالية ($)", min_value=0.0, value=f("hr_value"), step=5.0)
+            hr_cost = c2.number_input("تكلفتها ($)", min_value=0.0, value=f("hr_cost"), step=5.0)
+            hr_cash = c3.number_input("النقد المتراكم لها ($)", min_value=0.0, value=f("hr_cash"), step=5.0)
+            hr_done = c4.selectbox("بيع 50% عند 2x", [0, 2], index=1 if f("hr_done") >= 2 else 0,
+                                   format_func=lambda x: "نُفذ" if x else "لم يُنفذ")
+            saved = st.form_submit_button("احفظ محفظتي")
+        if saved:
+            new = {"start_date": start.isoformat() if start else "", "monthly": monthly, "tranche": tranche,
+                   "tranches_total": int(total), "tranches_done": int(done), "last_tranche": last.isoformat() if last else "",
+                   "hr_value": hr_value, "hr_cost": hr_cost, "hr_cash": hr_cash, "hr_done": hr_done}
+            for i, g in enumerate(gates, 1):
+                new[f"g{i}"] = bool(g)
+            for k, (units, cost, lvl) in assets.items():
+                new.update({f"{k}_units": units, f"{k}_cost": cost, f"{k}_done": lvl})
+                if p.get(f"{k}_peak") is not None:
+                    new[f"{k}_peak"] = p[f"{k}_peak"]
+            st.session_state["portfolio"] = new
+            st.success("تم الحفظ لهذه الجلسة، وكل القواعد تُحسب من جديد.")
+            st.rerun(scope="fragment")
+        if current:
+            st.markdown("لحفظ محفظتك بشكل دائم: افتح إعدادات التطبيق في Streamlit Cloud ← **Secrets**، والصق هذا النص ثم احفظ:")
+            st.code(_toml(current), language="toml")
 
 
 html(ui.CSS)
+html(ui_v51.CSS)
 
 
 @st.fragment(run_every=config.REFRESH_SECONDS)
@@ -1724,32 +2854,63 @@ def dashboard() -> None:
     signal = decide(metrics)
     phase = cycle_phase(ctx)
 
+    portfolio = load_portfolio()
+    rows = feed.daily_rows(data)
+    stables = feed.stablecoins(data)
+    prices = feed.prices(data)
+    btc = {"price": ctx.get("price"), "ma200": ctx.get("ma200d"), "ma200w": ctx.get("ma200w")}
+    res = v51.evaluate(rows, feed.cpi_months(data), stables, portfolio, prices, btc, now)
+    derivs_f = data.get("derivs")
+    derivs = derivs_f.payload if derivs_f and derivs_f.ok else None
+
     with head:
         html(ui.header(data, now))
-    html(ui.signal_bar(signal, ctx))
 
-    left, right = st.columns(2, gap="medium")
-    with left:
-        html(ui.slider("valuation", signal.valuation))
-    with right:
-        html(ui.slider("weather", signal.weather))
-
-    left, right = st.columns([1.15, 1], gap="medium")
-    with left:
-        html(ui.matrix(signal, MATRIX))
-    with right:
-        html(ui.cycle_card(ctx, phase))
-
-    price_chart(ctx)
-    html(ui.data_table(metrics, now))
-
-    with st.expander("كيف تُحسب الإشارة · Methodology"):
-        html(ui.methodology())
-    failures = [f for f in data.values() if f.error]
-    if failures:
-        with st.expander(f"سجل أخطاء المصادر ({len(failures)})"):
-            for fetched in failures:
-                st.code(f"[{fetched.key}] {fetched.status}: {fetched.error}", language=None)
+    tabs = st.tabs(["اليوم", "محفظتي", "خريطة الأسعار", "مؤشرات المحترفين", "الرسوم", "المصادر"])
+    with tabs[0]:
+        html(ui_v51.rule_card(res["rules"], res["feed"], ctx.get("price")))
+        left, right = st.columns([1, 1.25], gap="medium")
+        with left:
+            html(ui_v51.conditions_card(res["rules"]))
+        with right:
+            html(ui_v51.buy_card(res["dca"]))
+        html(ui_v51.switches_card(res["rules"], res["feed"], stables))
+    with tabs[1]:
+        html(ui_v51.portfolio_card(res["summary"], res["holdings"], res["feed"], bool(portfolio)))
+        portfolio_form(portfolio)
+    with tabs[2]:
+        html(ui_v51.levels_card(res["levels"]))
+    with tabs[3]:
+        html(ui_v51.pro_kpis(res["feed"], ctx, stables, derivs))
+        left, right = st.columns(2, gap="medium")
+        with left:
+            html(ui.slider("valuation", signal.valuation))
+        with right:
+            html(ui.slider("weather", signal.weather))
+        left, right = st.columns([1.15, 1], gap="medium")
+        with left:
+            html(ui.matrix(signal, MATRIX))
+        with right:
+            html(ui.cycle_card(ctx, phase))
+        html(ui.data_table(metrics, now))
+    with tabs[4]:
+        realized_chart(rows)
+        price_chart(ctx)
+        fng = data.get("fng_hist")
+        bars_chart((fng.payload or [])[-120:] if fng and fng.ok else [], "الخوف والطمع اليومي (الأحمر تحت 15، حد الشرط أ)",
+                   "", line=v51.PLAN["fng_max"], red_below=v51.PLAN["fng_max"])
+        etf = data.get("etf")
+        bars_chart((etf.payload or [])[-90:] if etf and etf.ok else [], "صافي تدفق صناديق BTC الفورية اليومي (مليون $)",
+                   "M$", scale=1e-6, red_below=0)
+    with tabs[5]:
+        html(ui_v51.feed_sources(res["feed"], data))
+        with st.expander("كيف تُحسب الإشارة · Methodology"):
+            html(ui.methodology())
+        failures = [f for f in data.values() if f.error]
+        if failures:
+            with st.expander(f"سجل أخطاء المصادر ({len(failures)})"):
+                for fetched in failures:
+                    st.code(f"[{fetched.key}] {fetched.status}: {fetched.error}", language=None)
     html(ui.footer())
 
 
