@@ -13,7 +13,7 @@ import sys
 import types
 
 _APP_DIR = os.path.dirname(os.path.abspath(__file__))
-_ORDER = ['config', 'http', 'cache', 'sources', 'engine', 'metrics', 'collect', 'ui', 'v51', 'feed', 'ui_v51', 'store', 'cycles', 'ui_cycles']
+_ORDER = ['config', 'http', 'cache', 'sources', 'engine', 'metrics', 'collect', 'ui', 'v51', 'feed', 'ui_v51', 'store', 'cycles', 'ui_cycles', 'bonds', 'lab', 'risk', 'ui_lab', 'ui_bonds']
 _SOURCES: dict[str, str] = {}
 
 # ======================================================================
@@ -86,6 +86,10 @@ TTL = {
     "eurusd": 12 * 3600, "usdjpy": 12 * 3600, "m2": 24 * 3600, "cfnai": 24 * 3600, "sahm": 24 * 3600,
     "t10y3m": 6 * 3600, "t10y2y": 6 * 3600, "claims": 12 * 3600, "vix": 3 * 3600, "spx": 3 * 3600,
     "nfci": 12 * 3600,
+    "cu_au": 3 * 3600,
+    "alts": 3 * 3600,
+    "curve": 3 * 3600, "move": 3 * 3600, "credit": 3 * 3600, "ig": 12 * 3600, "tp": 12 * 3600,
+    "real_hist": 12 * 3600,
 }
 
 # ---------------------------------------------------------------------------
@@ -354,6 +358,8 @@ from __future__ import annotations
 import csv
 import io
 import re
+import threading
+import time
 from datetime import datetime, timedelta, timezone
 
 from .config import HALVING_INTERVAL, KNOWN_HALVINGS, secret
@@ -449,21 +455,27 @@ def parse_coinmetrics(data: dict, metric: str) -> list[list]:
     return _sorted_series(points)
 
 
-def yahoo_history(symbol: str, range_: str = "5y", interval: str = "1d") -> list[list]:
+def yahoo_history(symbol: str, range_: str = "5y", interval: str = "1d", adjusted: bool = False) -> list[list]:
     data = get_json(
         f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}",
         params={"range": range_, "interval": interval, "includePrePost": "false"},
     )
-    return parse_yahoo_chart(data)
+    return parse_yahoo_chart(data, adjusted)
 
 
-def parse_yahoo_chart(data: dict) -> list[list]:
+def parse_yahoo_chart(data: dict, adjusted: bool = False) -> list[list]:
+    """Daily closes. adjusted=True uses dividend-adjusted closes when Yahoo sends them (for bond funds)."""
     chart = data.get("chart") or {}
     if chart.get("error"):
         raise ValueError(str(chart["error"]))
     result = chart["result"][0]
     stamps = result.get("timestamp") or []
-    closes = (result.get("indicators", {}).get("quote") or [{}])[0].get("close") or []
+    indicators = result.get("indicators", {})
+    closes = (indicators.get("quote") or [{}])[0].get("close") or []
+    if adjusted:
+        adj = (indicators.get("adjclose") or [{}])[0].get("adjclose") or []
+        if len(adj) == len(stamps) and any(x is not None for x in adj):
+            closes = adj
     points = {}
     for stamp, close in zip(stamps, closes):
         value = _float(close)
@@ -531,18 +543,35 @@ def parse_bgeometrics_mvrv(data) -> dict:
 
 
 # ---------------------------------------------------------------- FRED (no key needed)
+# FRED can be slow or unreachable from cloud servers. At most 3 requests go at once, and after a
+# connection failure every FRED call fails at once for 15 minutes so the backups answer quickly.
+_FRED_GATE = threading.BoundedSemaphore(3)
+_FRED_STATE = {"down_until": 0.0, "why": ""}
+FRED_TIMEOUT = (4, 10)
+
+
 def fred_series(series_id: str, years: int = 3) -> list[list]:
+    if time.monotonic() < _FRED_STATE["down_until"]:
+        raise ConnectionError(f"FRED skipped: unreachable a few minutes ago ({_FRED_STATE['why']})")
     start = _start(365 * years)
     key = secret("FRED_API_KEY")
-    if key:
-        data = get_json(
-            "https://api.stlouisfed.org/fred/series/observations",
-            params={"series_id": series_id, "api_key": key, "file_type": "json", "observation_start": start},
-        )
-        rows = parse_fred_json(data)
-    else:
-        text = get_text("https://fred.stlouisfed.org/graph/fredgraph.csv", params={"id": series_id, "cosd": start})
-        rows = parse_fred_csv(text)
+    try:
+        with _FRED_GATE:
+            if key:
+                data = get_json(
+                    "https://api.stlouisfed.org/fred/series/observations",
+                    params={"series_id": series_id, "api_key": key, "file_type": "json", "observation_start": start},
+                    timeout=FRED_TIMEOUT,
+                )
+                rows = parse_fred_json(data)
+            else:
+                text = get_text("https://fred.stlouisfed.org/graph/fredgraph.csv",
+                                params={"id": series_id, "cosd": start}, timeout=FRED_TIMEOUT)
+                rows = parse_fred_csv(text)
+    except Exception as exc:  # noqa: BLE001 - any network failure trips the breaker
+        if not isinstance(exc, ValueError):
+            _FRED_STATE.update(down_until=time.monotonic() + 900, why=type(exc).__name__)
+        raise
     if not rows:
         raise ValueError(f"FRED {series_id}: no observations")
     return rows
@@ -869,6 +898,27 @@ def alternative_fng_all() -> list[list]:
     return parse_fng_history(get_json("https://api.alternative.me/fng/", params={"limit": 0, "format": "json"}))
 
 
+def coinmetrics_alts(days: int = 800) -> dict[str, list[list]]:
+    """Daily closes for ETH, SOL and LINK: {"eth": [[day, close], ...], ...}."""
+    data = get_json(
+        f"{COINMETRICS}/timeseries/asset-metrics",
+        params={"assets": "eth,sol,link", "metrics": "PriceUSD", "frequency": "1d",
+                "start_time": _start(days), "page_size": 10000},
+    )
+    return parse_coinmetrics_alts(data)
+
+
+def parse_coinmetrics_alts(data: dict) -> dict[str, list[list]]:
+    out: dict[str, dict[str, float]] = {}
+    for row in data.get("data", []):
+        asset, value = str(row.get("asset") or ""), _float(row.get("PriceUSD"))
+        if asset and value is not None and row.get("time"):
+            out.setdefault(asset, {})[str(row["time"])[:10]] = value
+    if not out:
+        raise ValueError("no Coin Metrics rows for eth, sol, link")
+    return {asset: _sorted_series(points) for asset, points in out.items()}
+
+
 # FRED series behind the money cycle, the economic cycle and risk appetite: key -> (series id, years)
 FRED_CYCLES = {
     "walcl": ("WALCL", 3),          # Fed total assets, $ millions, weekly (Wednesday)
@@ -888,6 +938,314 @@ FRED_CYCLES = {
     "spx": ("SP500", 2),            # S&P 500 index, daily
     "nfci": ("NFCI", 2),            # Chicago Fed financial conditions; above 0 = tighter than average
 }
+
+
+# ---------------------------------------------------------------- Official backups for FRED series
+_MEMO: dict = {}
+_MEMO_LOCK = threading.Lock()
+
+
+def _memo(key: str, ttl: float, fn):
+    """Share one download between providers that need the same file (e.g. the Treasury curve)."""
+    with _MEMO_LOCK:
+        hit = _MEMO.get(key)
+        if hit and time.monotonic() - hit[0] < ttl:
+            return hit[1]
+    value = fn()
+    with _MEMO_LOCK:
+        _MEMO[key] = (time.monotonic(), value)
+    return value
+
+
+def _us_day(text: str) -> str:
+    month, day, year = text.strip().split("/")
+    return f"{int(year):04d}-{int(month):02d}-{int(day):02d}"
+
+
+def parse_treasury_csv(text: str) -> dict[str, dict[str, float]]:
+    """Treasury daily curve CSV -> {column: {day: value}}; dates are MM/DD/YYYY, newest first."""
+    reader = csv.reader(io.StringIO(text))
+    header = next(reader, None)
+    if not header or header[0].strip().lower() != "date":
+        raise ValueError("unexpected Treasury CSV")
+    cols: dict[str, dict[str, float]] = {h.strip(): {} for h in header[1:]}
+    for record in reader:
+        if not record or not record[0].strip():
+            continue
+        try:
+            day = _us_day(record[0])
+        except ValueError:
+            continue
+        for name, cell in zip(header[1:], record[1:]):
+            value = _float(cell)
+            if value is not None:
+                cols[name.strip()][day] = value
+    return cols
+
+
+def treasury_curve(kind: str = "daily_treasury_yield_curve", years: int = 2) -> dict[str, dict[str, float]]:
+    def load():
+        this_year = datetime.now(UTC).year
+        merged: dict[str, dict[str, float]] = {}
+        for year in range(this_year - years + 1, this_year + 1):
+            url = (f"https://home.treasury.gov/resource-center/data-chart-center/interest-rates/"
+                   f"daily-treasury-rates.csv/{year}/all?type={kind}&field_tdr_date_value={year}&page&_format=csv")
+            for name, points in parse_treasury_csv(get_text(url)).items():
+                merged.setdefault(name.upper(), {}).update(points)
+        if not any(merged.values()):
+            raise ValueError("no Treasury rates")
+        return merged
+    return _memo(f"treasury:{kind}:{years}", 600, load)
+
+
+def treasury_series(column: str, minus: str | None = None, kind: str = "daily_treasury_yield_curve") -> list[list]:
+    """One maturity of the official Treasury curve, or the spread between two (e.g. 10 Yr minus 3 Mo)."""
+    cols = treasury_curve(kind)
+    a = cols.get(column.upper()) or {}
+    if minus:
+        b = cols.get(minus.upper()) or {}
+        points = {d: round(a[d] - b[d], 2) for d in a if d in b}
+    else:
+        points = dict(a)
+    if not points:
+        raise ValueError(f"Treasury {column}: no rows")
+    return _sorted_series(points)
+
+
+def nyfed_effr(days: int = 800) -> list[list]:
+    """Effective federal funds rate from the New York Fed (the source behind FRED's DFF)."""
+    data = get_json(f"https://markets.newyorkfed.org/api/rates/unsecured/effr/last/{days}.json")
+    return parse_nyfed_effr(data)
+
+
+def parse_nyfed_effr(data: dict) -> list[list]:
+    points = {}
+    for row in data.get("refRates") or []:
+        value = _float(row.get("percentRate"))
+        if value is not None and row.get("effectiveDate"):
+            points[str(row["effectiveDate"])[:10]] = value
+    if not points:
+        raise ValueError("no EFFR rows")
+    return _sorted_series(points)
+
+
+def nyfed_rrp(days: int = 1100) -> list[list]:
+    """Overnight reverse repo accepted at the New York Fed, in $ billions (like FRED's RRPONTSYD)."""
+    data = get_json("https://markets.newyorkfed.org/api/rp/reverserepo/propositions/search.json",
+                    params={"startDate": _start(days), "endDate": datetime.now(UTC).strftime("%Y-%m-%d")})
+    return parse_nyfed_rrp(data)
+
+
+def parse_nyfed_rrp(data: dict) -> list[list]:
+    points: dict[str, float] = {}
+    for op in ((data.get("repo") or {}).get("operations") or []):
+        if "reverse" not in str(op.get("operationType", "reverse")).lower():
+            continue
+        value = _float(op.get("totalAmtAccepted"))
+        day = str(op.get("operationDate") or "")[:10]
+        if value is not None and day:
+            points[day] = points.get(day, 0.0) + value / 1e9
+    if not points:
+        raise ValueError("no reverse repo rows")
+    return _sorted_series(points)
+
+
+def treasury_tga(days: int = 1100) -> list[list]:
+    """Treasury General Account closing balance from the Daily Treasury Statement, in $ millions."""
+    data = get_json(
+        "https://api.fiscaldata.treasury.gov/services/api/fiscal_service/v1/accounting/dts/operating_cash_balance",
+        params={"filter": f"record_date:gte:{_start(days)}", "sort": "record_date", "page[size]": 10000,
+                "fields": "record_date,account_type,close_today_bal,open_today_bal"},
+    )
+    return parse_treasury_tga(data)
+
+
+def parse_treasury_tga(data: dict) -> list[list]:
+    points = {}
+    for row in data.get("data") or []:
+        kind = str(row.get("account_type") or "").lower()
+        if "closing balance" not in kind:
+            continue
+        value = _float(row.get("close_today_bal"))
+        if value is None:
+            value = _float(row.get("open_today_bal"))  # newer statements keep the closing figure here
+        if value is not None and row.get("record_date"):
+            points[str(row["record_date"])[:10]] = value
+    if not points:
+        raise ValueError("no TGA rows")
+    return _sorted_series(points)
+
+
+def nyfed_soma(days: int = 1100) -> list[list]:
+    """Securities the Fed holds (SOMA), $ millions: most of the Fed's balance sheet, a stand-in for WALCL."""
+    data = get_json("https://markets.newyorkfed.org/api/soma/summary.json")
+    return parse_nyfed_soma(data, _start(days))
+
+
+def parse_nyfed_soma(data: dict, start: str = "0000") -> list[list]:
+    points = {}
+    for row in ((data.get("soma") or {}).get("summary") or []):
+        day = str(row.get("asOfDate") or "")[:10]
+        value = _float(row.get("total"))
+        if day >= start and value is not None:
+            points[day] = value / 1e6
+    if not points:
+        raise ValueError("no SOMA rows")
+    return _sorted_series(points)
+
+
+def chicagofed_csv(url: str, date_col: str, value_col: str) -> list[list]:
+    return parse_chicagofed(get_text(url), date_col, value_col)
+
+
+def parse_chicagofed(text: str, date_col: str, value_col: str) -> list[list]:
+    reader = csv.DictReader(io.StringIO(text))
+    points = {}
+    for row in reader:
+        raw, value = (row.get(date_col) or "").strip(), _float(row.get(value_col))
+        if not raw or value is None:
+            continue
+        if "/" in raw and len(raw.split("/")) == 2:          # CFNAI: 2026/10
+            year, month = raw.split("/")
+            day = f"{int(year):04d}-{int(month):02d}-01"
+        else:                                                # NFCI: 12/05/2026
+            day = _us_day(raw)
+        points[day] = value
+    if not points:
+        raise ValueError(f"no {value_col} rows")
+    return _sorted_series(points)
+
+
+def chicagofed_cfnai() -> list[list]:
+    return chicagofed_csv("https://www.chicagofed.org/-/media/publications/cfnai/cfnai-data-series-csv.csv",
+                          "Date", "CFNAI_MA3")
+
+
+def chicagofed_nfci() -> list[list]:
+    return chicagofed_csv("https://www.chicagofed.org/-/media/publications/nfci/nfci-data-series-csv.csv",
+                          "Friday_of_Week", "NFCI")
+
+
+def bls_series(series_id: str) -> list[list]:
+    """Monthly BLS series (public API v1, no key, about three years)."""
+    return parse_bls(get_json(f"https://api.bls.gov/publicAPI/v1/timeseries/data/{series_id}"))
+
+
+def parse_bls(data: dict) -> list[list]:
+    if str(data.get("status", "")).upper() not in ("REQUEST_SUCCEEDED", ""):
+        raise ValueError(f"BLS: {data.get('status')} {data.get('message')}")
+    series = ((data.get("Results") or {}).get("series") or [{}])[0]
+    points = {}
+    for row in series.get("data") or []:
+        period, value = str(row.get("period") or ""), _float(row.get("value"))
+        if period.startswith("M") and period != "M13" and value is not None:
+            points[f"{int(row['year']):04d}-{int(period[1:]):02d}-01"] = value
+    if not points:
+        raise ValueError("no BLS rows")
+    return _sorted_series(points)
+
+
+def sahm_from_unemployment(rows: list[list]) -> list[list]:
+    """Sahm rule from the unemployment rate: 3-month average minus its lowest 3-month average in the prior 12 months."""
+    values = [v for _, v in rows]
+    out = {}
+    ma3 = [None if i < 2 else sum(values[i - 2:i + 1]) / 3 for i in range(len(values))]
+    for i in range(14, len(values)):
+        prior = [m for m in ma3[i - 12:i] if m is not None]
+        if ma3[i] is not None and prior:
+            out[rows[i][0]] = round(ma3[i] - min(prior), 2)
+    if not out:
+        raise ValueError("not enough unemployment history for the Sahm rule")
+    return _sorted_series(out)
+
+
+def sahm_bls() -> list[list]:
+    return sahm_from_unemployment(bls_series("LNS14000000"))
+
+
+def frankfurter_fx(symbol: str, invert: bool, days: int = 1100) -> list[list]:
+    """ECB reference rates via Frankfurter. invert=True gives USD per unit (like DEXUSEU)."""
+    data = get_json(f"https://api.frankfurter.dev/v1/{_start(days)}..", params={"from": "USD", "to": symbol})
+    points = {}
+    for day, row in (data.get("rates") or {}).items():
+        value = _float((row or {}).get(symbol))
+        if value:
+            points[str(day)[:10]] = 1 / value if invert else value
+    if not points:
+        raise ValueError(f"no USD/{symbol} rates")
+    return _sorted_series(points)
+
+
+def copper_gold_yahoo() -> list[list]:
+    """Copper (USD/lb) divided by gold (USD/oz), x1000: rises when markets expect growth, falls on fear."""
+    copper = dict((d, v) for d, v in yahoo_history("HG=F", "2y", "1d"))
+    gold = dict((d, v) for d, v in yahoo_history("GC=F", "2y", "1d"))
+    points = {d: round(copper[d] / gold[d] * 1000, 4) for d in copper if d in gold and gold[d]}
+    if not points:
+        raise ValueError("no copper/gold overlap")
+    return _sorted_series(points)
+
+
+# ---------------------------------------------------------------- Bond market
+def treasury_years(kind: str, first_year: int) -> dict[str, dict[str, float]]:
+    """Every year of a Treasury curve since first_year. Past years never change, so they are kept a week."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    this_year = datetime.now(UTC).year
+
+    def one(year):
+        url = (f"https://home.treasury.gov/resource-center/data-chart-center/interest-rates/"
+               f"daily-treasury-rates.csv/{year}/all?type={kind}&field_tdr_date_value={year}&page&_format=csv")
+        ttl = 600 if year == this_year else 7 * 86400
+        return _memo(f"treasury-year:{kind}:{year}", ttl, lambda: parse_treasury_csv(get_text(url)))
+
+    merged: dict[str, dict[str, float]] = {}
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for cols in pool.map(one, range(first_year, this_year + 1)):
+            for name, points in cols.items():
+                merged.setdefault(name.upper(), {}).update(points)
+    if not any(merged.values()):
+        raise ValueError("no Treasury history")
+    return merged
+
+
+def treasury_bonds() -> dict[str, list[list]]:
+    """3-month, 2-, 10- and 30-year Treasury yields for the last two years."""
+    cols = treasury_curve()
+    out = {name: _sorted_series(cols[name]) for name in ("3 MO", "2 YR", "10 YR", "30 YR") if cols.get(name)}
+    if "10 YR" not in out or "2 YR" not in out:
+        raise ValueError("Treasury curve without 2Y or 10Y")
+    return out
+
+
+def fred_bonds() -> dict[str, list[list]]:
+    out = {"3 MO": fred_series("DGS3MO", 2), "2 YR": fred_series("DGS2", 2), "10 YR": fred_series("DGS10", 2)}
+    try:
+        out["30 YR"] = fred_series("DGS30", 2)
+    except Exception:  # noqa: BLE001 - the 30-year is optional
+        pass
+    return out
+
+
+def real_yield_history(first_year: int = 2015) -> list[list]:
+    """Real 10-year Treasury yield, daily since first_year (for the Strategy Lab's bond rules)."""
+    cols = treasury_years("daily_treasury_real_yield_curve", first_year)
+    points = cols.get("10 YR") or {}
+    if not points:
+        raise ValueError("no real-yield history")
+    return _sorted_series(points)
+
+
+def credit_proxy(range_: str = "10y") -> list[list]:
+    """High-yield bonds against Treasuries: HYG ÷ IEF, dividend-adjusted, x100.
+
+    It falls when investors demand more to lend to risky companies (credit spreads widen)."""
+    hyg = dict((d, v) for d, v in yahoo_history("HYG", range_, "1d", adjusted=True))
+    ief = dict((d, v) for d, v in yahoo_history("IEF", range_, "1d", adjusted=True))
+    points = {d: round(hyg[d] / ief[d] * 100, 4) for d in hyg if d in ief and ief[d]}
+    if len(points) < 30:
+        raise ValueError("not enough HYG/IEF overlap")
+    return _sorted_series(points)
 
 
 # ---------------------------------------------------------------- Chain / halving
@@ -1447,13 +1805,19 @@ PROVIDERS = {
         ("Yahoo Finance (DXY)", sources.dxy_yahoo),
         ("FRED (DTWEXBGS)", sources.dollar_fred),
     ],
+    # Official sources first where FRED only republishes them; FRED stays as a backup.
     "us10y": [
+        ("US Treasury", lambda: sources.treasury_series("10 Yr")),
         ("FRED (DGS10)", lambda: sources.fred_series("DGS10")),
         ("Yahoo Finance (^TNX)", sources.treasury_10y_yahoo),
     ],
-    "real10y": [("FRED (DFII10)", lambda: sources.fred_series("DFII10"))],
-    "fedfunds": [("FRED (DFF)", lambda: sources.fred_series("DFF"))],
-    "cpi": [("FRED (CPIAUCSL)", lambda: sources.fred_series("CPIAUCSL", years=3))],
+    "real10y": [
+        ("US Treasury (real yield)", lambda: sources.treasury_series("10 YR", kind="daily_treasury_real_yield_curve")),
+        ("FRED (DFII10)", lambda: sources.fred_series("DFII10")),
+    ],
+    "fedfunds": [("New York Fed (EFFR)", sources.nyfed_effr), ("FRED (DFF)", lambda: sources.fred_series("DFF"))],
+    "cpi": [("FRED (CPIAUCSL)", lambda: sources.fred_series("CPIAUCSL", years=3)),
+            ("BLS (CUSR0000SA0)", lambda: sources.bls_series("CUSR0000SA0"))],
     "stables": [("DefiLlama", sources.defillama_stables)],
     "etf": [
         ("SoSoValue", sources.sosovalue_etf),
@@ -1483,6 +1847,37 @@ def _fred(series_id: str, years: int):
 
 for _key, (_sid, _years) in sources.FRED_CYCLES.items():
     PROVIDERS[_key] = [(f"FRED ({_sid})", _fred(_sid, _years))]
+
+# Official backups for the cycle series. Same data as FRED first; stand-ins (marked) after FRED.
+_FIRST = {
+    "t10y3m": [("US Treasury (10Y−3M)", lambda: sources.treasury_series("10 Yr", minus="3 Mo"))],
+    "t10y2y": [("US Treasury (10Y−2Y)", lambda: sources.treasury_series("10 Yr", minus="2 Yr"))],
+    "rrp": [("New York Fed (RRP)", sources.nyfed_rrp)],
+    "tga": [("US Treasury (Daily Statement)", sources.treasury_tga)],
+    "cfnai": [("Chicago Fed (CFNAI-MA3)", sources.chicagofed_cfnai)],
+    "nfci": [("Chicago Fed (NFCI)", sources.chicagofed_nfci)],
+    "vix": [("Yahoo Finance (^VIX)", lambda: sources.yahoo_history("^VIX", "2y", "1d"))],
+    "spx": [("Yahoo Finance (^GSPC)", lambda: sources.yahoo_history("^GSPC", "2y", "1d"))],
+    "eurusd": [("ECB via Frankfurter", lambda: sources.frankfurter_fx("EUR", invert=True))],
+    "usdjpy": [("ECB via Frankfurter", lambda: sources.frankfurter_fx("JPY", invert=False))],
+}
+_AFTER = {
+    "walcl": [("New York Fed SOMA (stand-in)", sources.nyfed_soma)],
+    "sahm": [("BLS unemployment (computed)", sources.sahm_bls)],
+}
+for _key, _chain in _FIRST.items():
+    PROVIDERS[_key] = _chain + PROVIDERS[_key]
+for _key, _chain in _AFTER.items():
+    PROVIDERS[_key] = PROVIDERS[_key] + _chain
+PROVIDERS["cu_au"] = [("Yahoo Finance (HG=F ÷ GC=F)", sources.copper_gold_yahoo)]
+# bond market
+PROVIDERS["curve"] = [("US Treasury (3M, 2Y, 10Y, 30Y)", sources.treasury_bonds), ("FRED (DGS*)", sources.fred_bonds)]
+PROVIDERS["move"] = [("Yahoo Finance (^MOVE)", lambda: sources.yahoo_history("^MOVE", "10y", "1d"))]
+PROVIDERS["credit"] = [("Yahoo Finance (HYG ÷ IEF)", sources.credit_proxy)]
+PROVIDERS["ig"] = [("FRED (BAMLC0A0CM)", lambda: sources.fred_series("BAMLC0A0CM", 3))]
+PROVIDERS["tp"] = [("FRED (THREEFYTP10)", lambda: sources.fred_series("THREEFYTP10", 3))]
+PROVIDERS["real_hist"] = [("US Treasury (real yields since 2015)", sources.real_yield_history)]
+PROVIDERS["alts"] = [("Coin Metrics", sources.coinmetrics_alts)]
 
 # Keys the constitution and the top of the page need; the cycles tab can fill in a refresh later.
 CORE_KEYS = ("btc_spot", "btc_history", "fng", "mvrv", "dxy", "us10y", "real10y", "fedfunds", "cpi", "stables",
@@ -3133,6 +3528,14 @@ def _dial(key, title, s, state, detail, ends, valuation=False, extra=None):
     return out
 
 
+MISSING = "بيانات ناقصة"
+
+
+def _detail(bits: list[str], have: int, total: int) -> str:
+    text = "، ".join(bits) if bits else "لا توجد قراءات متاحة الآن"
+    return f"{text}. ({have} من {total} مؤشرات متاحة)"
+
+
 def btc_closes(data: dict) -> list[tuple[str, float]]:
     """Longest daily BTC close series available: full history, else 400 days, else 5 years."""
     for key in ("btc_long", "btc_daily"):
@@ -3199,8 +3602,10 @@ def liquidity(data: dict, stables: dict | None = None) -> dict:
              (score(m2_yoy, (0, 3, 6, 9), (-2, -1, 0, 1, 2)), 1),
              (score(st30, (-2, -0.5, 0.5, 2), (-2, -1, 0, 1, 2)), 1),
              (score(dxy_60, (-3, -1, 1, 3), (2, 1, 0, -1, -2)), 1)]
-    s = wavg(parts)
-    state = "غير متاح" if s is None else ("تتوسع" if s >= 0.75 else "تنكمش" if s <= -0.75 else "مختلطة")
+    have = sum(x is not None for x, _ in parts)
+    # The verdict needs net liquidity (the main input) or at least 3 of the 5 inputs.
+    s = wavg(parts) if (parts[0][0] is not None or have >= 3) else None
+    state = MISSING if s is None else ("تتوسع" if s >= 0.75 else "تنكمش" if s <= -0.75 else "مختلطة")
     bits = []
     if net_13w is not None:
         bits.append("السيولة الأمريكية الصافية %+.1f%% في 13 أسبوعاً" % net_13w)
@@ -3208,9 +3613,12 @@ def liquidity(data: dict, stables: dict | None = None) -> dict:
         bits.append("ميزانيات البنوك المركزية الثلاثة %+.1f%% في 3 أشهر" % g3_3m)
     if m2_yoy is not None:
         bits.append("M2 الأمريكي %+.1f%% سنوياً" % m2_yoy)
+    if st30 is not None:
+        bits.append("العملات المستقرة %+.1f%% في 30 يوماً" % st30)
+    if dxy_60 is not None:
+        bits.append("الدولار %+.1f%% في 60 يوماً" % dxy_60)
     return {
-        "dial": _dial("liquidity", "دورة السيولة", s, state, "، ".join(bits) or "بيانات السيولة غير متاحة الآن.",
-                      ("تنكمش", "تتوسع")),
+        "dial": _dial("liquidity", "دورة السيولة", s, state, _detail(bits, have, 5), ("تنكمش", "تتوسع")),
         "net": net, "net_now": net_now, "net_13w": net_13w, "net_52w": net_52w,
         "g3": g3, "g3_now": g3_now, "g3_3m": g3_3m, "g3_12m": g3_12m,
         "m2_yoy": m2_yoy, "m2_month": m2_month, "dxy_60": dxy_60, "stables_30": st30,
@@ -3258,13 +3666,20 @@ def economy(data: dict, cpi_months: list[dict]) -> dict:
     else:
         curve_s, curve_ar = 0, "مسطح لكنه موجب"
 
+    cu = _series(data, "cu_au")
+    cu_now = cu[-1] if cu else None
+    cu_3m = pct(cu_now[1], _At(cu)(shift(cu_now[0], -91))) if cu_now else None
+
     parts = [(score(cf_now and cf_now[1], (-0.7, -0.35, 0, 0.2), (-2, -1, 0, 1, 2)), 2),
              (score(sahm_now and sahm_now[1], (0, 0.3, 0.5), (1, 0, -1, -2)), 1),
              (curve_s, 1),
-             (score(claims_rise, (3, 10, 20), (1, 0, -1, -2)), 1)]
-    s = wavg(parts)
+             (score(claims_rise, (3, 10, 20), (1, 0, -1, -2)), 1),
+             (score(cu_3m, (-10, -3, 3, 10), (-2, -1, 0, 1, 2)), 1)]
+    have = sum(x is not None for x, _ in parts)
+    # The verdict needs a growth gauge (Chicago Fed or Sahm) and at least 3 inputs.
+    s = wavg(parts) if (parts[0][0] is not None or parts[1][0] is not None) and have >= 3 else None
     if s is None:
-        state = "غير متاح"
+        state = MISSING
     elif s >= 0.75:
         state = "نمو فوق الاتجاه"
     elif s > -0.75:
@@ -3287,9 +3702,11 @@ def economy(data: dict, cpi_months: list[dict]) -> dict:
         bits.append("ساهم %.2f" % sahm_now[1])
     if c3m_now:
         bits.append("منحنى 10س−3ش %+.2f" % c3m_now[1])
+    if cu_3m is not None:
+        bits.append("النحاس/الذهب %+.1f%% في 3 أشهر" % cu_3m)
     return {
-        "dial": _dial("economy", "الدورة الاقتصادية", s, state, "، ".join(bits) or "بيانات الاقتصاد غير متاحة الآن.",
-                      ("ركود", "توسع")),
+        "dial": _dial("economy", "الدورة الاقتصادية", s, state, _detail(bits, have, 5), ("ركود", "توسع")),
+        "cu_au": cu_now, "cu_au_3m": cu_3m,
         "cfnai": cf_now, "cfnai_3m": cf_3m, "sahm": sahm_now, "t10y3m": c3m_now, "t10y3m_min": c3m_min,
         "t10y2y": c2y_now, "curve_ar": curve_ar, "claims_4w": claims_4w, "claims_low": claims_low,
         "claims_rise": claims_rise, "claims_date": claims[-1][0] if claims else None,
@@ -3338,22 +3755,22 @@ def risk(data: dict) -> dict:
     nfci_now = nfci[-1] if nfci else None
     hy = _series(data, "hy")
     hy_now = hy[-1] if hy else None
+    # credit spreads are scored in the bond dial, so they are shown here but not counted twice
     parts = [(score(spx_dist, (-8, -2, 2, 8), (-2, -1, 0, 1, 2)), 1),
              (score(vix_now and vix_now[1], (15, 20, 28), (1, 0, -1, -2)), 1),
-             (score(nfci_now and nfci_now[1], (-0.3, 0, 0.5), (1, 0, -1, -2)), 1),
-             (score(hy_now and hy_now[1], (3, 4.5, 6), (1, 0, -1, -2)), 1)]
-    s = wavg(parts)
-    state = "غير متاح" if s is None else ("شهية للمخاطرة" if s >= 0.75 else "هروب من المخاطرة" if s <= -0.75 else "حذر")
+             (score(nfci_now and nfci_now[1], (-0.3, 0, 0.5), (1, 0, -1, -2)), 1)]
+    have = sum(x is not None for x, _ in parts)
+    s = wavg(parts) if have >= 2 else None
+    state = MISSING if s is None else ("شهية للمخاطرة" if s >= 0.75 else "هروب من المخاطرة" if s <= -0.75 else "حذر")
     bits = []
     if spx_dist is not None:
         bits.append("S&P 500 %+.1f%% عن متوسط 200 جلسة" % spx_dist)
     if vix_now:
         bits.append("VIX %.1f" % vix_now[1])
-    if hy_now:
-        bits.append("فارق السندات الخطرة %.2f%%" % hy_now[1])
+    if nfci_now:
+        bits.append("الظروف المالية %+.2f" % nfci_now[1])
     return {
-        "dial": _dial("risk", "شهية المخاطرة", s, state, "، ".join(bits) or "بيانات الأسواق غير متاحة الآن.",
-                      ("هروب", "إقبال")),
+        "dial": _dial("risk", "شهية المخاطرة", s, state, _detail(bits, have, 3), ("هروب", "إقبال")),
         "spx": spx_now, "spx_ma200": spx_ma, "spx_dist": spx_dist, "vix": vix_now, "nfci": nfci_now, "hy": hy_now,
     }
 
@@ -3487,12 +3904,18 @@ def mvrv_dial(fs: dict | None) -> dict:
 
 
 # ------------------------------------------------------------------ the compass
-def compass(liq: dict, eco: dict, rsk: dict, clk: dict, gld: dict, mine: dict, cyc: dict, mv: dict) -> dict:
-    macro = wavg([(liq["dial"]["score"], 2), (eco["dial"]["score"], 1), (rsk["dial"]["score"], 1)])
-    value = wavg([(cyc["score"], 1), (mv["score"], 1), (mine["dial"]["score"], 1)])
+def compass(liq: dict, eco: dict, rsk: dict, clk: dict, gld: dict, mine: dict, cyc: dict, mv: dict,
+            bnd: dict | None = None) -> dict:
+    bond_dial = (bnd or {}).get("dial") or _dial("bonds", "سوق السندات", None, MISSING, "لا توجد قراءات متاحة الآن.",
+                                                  ("تشديد", "تيسير"))
+    macro_parts = [(liq["dial"]["score"], 2), (eco["dial"]["score"], 1), (rsk["dial"]["score"], 1),
+                   (bond_dial["score"], 1)]
+    value_parts = [(cyc["score"], 1), (mv["score"], 1), (mine["dial"]["score"], 1)]
+    macro = wavg(macro_parts) if sum(x is not None for x, _ in macro_parts) >= 3 else None
+    value = wavg(value_parts) if sum(x is not None for x, _ in value_parts) >= 2 else None
     m_key = None if macro is None else ("tail" if macro >= 0.75 else "head" if macro <= -0.75 else "mixed")
     v_key = None if value is None else ("cheap" if value <= -0.75 else "dear" if value >= 0.75 else "mid")
-    m_ar = {"tail": "داعمة", "head": "معاكسة", "mixed": "مختلطة", None: "غير معروفة"}[m_key]
+    m_ar = {"tail": "داعمة", "head": "معاكسة", "mixed": "مختلطة", None: "بيانات ناقصة"}[m_key]
     v_ar = {"cheap": "رخيص تاريخياً", "dear": "مكلف تاريخياً", "mid": "متوسط", None: "غير معروف"}[v_key]
     reads = {
         ("cheap", "head"): "رخيص تاريخياً والرياح الكلية معاكسة. في الدورات السابقة تكوّن القاع ببطء وقد نزل السعر "
@@ -3508,8 +3931,10 @@ def compass(liq: dict, eco: dict, rsk: dict, clk: dict, gld: dict, mine: dict, c
     }
     return {"macro": None if macro is None else round(macro, 2), "value": None if value is None else round(value, 2),
             "macro_key": m_key, "value_key": v_key, "macro_ar": m_ar, "value_ar": v_ar,
-            "read": reads.get((v_key, m_key), "بعض البيانات غير متاح بعد، فالقراءة غير مكتملة."),
-            "macro_dials": [liq["dial"], eco["dial"], rsk["dial"], gld["dial"]],
+            "read": reads.get((v_key, m_key), "مصادر الاقتصاد والسيولة لم تصل بعد، فلا توجد قراءة كاملة الآن. "
+                              "راجع تبويب «المصادر» لترى أي مصدر متأخر."),
+            "macro_dials": [liq["dial"], bond_dial, eco["dial"], rsk["dial"], gld["dial"]],
+            "bond_alerts": (bnd or {}).get("alerts") or [],
             "value_dials": [cyc, mv, mine["dial"]], "clock": clk}
 
 
@@ -3523,11 +3948,41 @@ def build(data: dict, ctx: dict, fs: dict | None, stables: dict, cpi_months: lis
     mine = miners(data, btc)
     cyc = four_year(ctx)
     mv = mvrv_dial(fs)
+    from . import bonds  # bonds imports helpers from this module
+    bnd = bonds.analyse(data)
     return {"liquidity": liq, "economy": eco, "clock": clk, "risk": rsk, "gold": gld, "miners": mine,
-            "compass": compass(liq, eco, rsk, clk, gld, mine, cyc, mv), "btc": btc}
+            "bonds": bnd, "compass": compass(liq, eco, rsk, clk, gld, mine, cyc, mv, bnd), "btc": btc}
 
 
 # ------------------------------------------------------------------ historical test
+def conditions(rows: list[tuple], fng: dict[str, float]) -> list[tuple[bool, bool, bool, float]]:
+    """Constitution conditions A, B, C and the drop from the 90-day high, for every row (day, close, mvrv).
+
+    Same definitions as v51.py; the rolling 90-day high uses a monotonic queue, so this is one pass."""
+    days = [r[0] for r in rows]
+    closes = [r[1] for r in rows]
+    window: deque = deque()
+    streak, last_low = 0, None
+    out = []
+    for i, (day, close, mvrv) in enumerate(rows):
+        start = shift(day, -DROP_WINDOW)
+        while window and days[window[0]] <= start:
+            window.popleft()
+        while window and closes[window[-1]] <= close:
+            window.pop()
+        window.append(i)
+        drop = (close / closes[window[0]] - 1) * 100
+        f = fng.get(day)
+        if f is not None and f < FNG_MAX:
+            streak = streak + 1 if last_low == shift(day, -1) else 1
+            last_low = day
+        else:
+            streak = 0
+        out.append((f is not None and f < FNG_MAX and streak >= FNG_DAYS,
+                    mvrv is not None and mvrv <= MVRV_MAX, drop <= -DROP_PCT, drop))
+    return out
+
+
 def backtest(long_rows: list, fng_rows: list) -> dict | None:
     """Replay the constitution's capitulation signal on every day since 2010.
 
@@ -3547,32 +4002,16 @@ def backtest(long_rows: list, fng_rows: list) -> dict | None:
     closes = [c for _, c, _ in rows]
     last_day = days[-1]
 
-    window: deque = deque()
-    streak, last_low = 0, None
     marks, tranches = [], []
     last_t = None
-    for i, (day, close, mvrv) in enumerate(rows):
-        start = shift(day, -DROP_WINDOW)
-        while window and days[window[0]] <= start:
-            window.popleft()
-        while window and closes[window[-1]] <= close:
-            window.pop()
-        window.append(i)
-        drop = (close / closes[window[0]] - 1) * 100
-        f = fng.get(day)
-        if f is not None and f < FNG_MAX:
-            streak = streak + 1 if last_low == shift(day, -1) else 1
-            last_low = day
-        else:
-            streak = 0
-        a = f is not None and f < FNG_MAX and streak >= FNG_DAYS
-        b = mvrv is not None and mvrv <= MVRV_MAX
-        c = drop <= -DROP_PCT
+    fng_by_day = fng
+    for i, (a, b, c, drop) in enumerate(conditions(rows, fng_by_day)):
+        day, close, mvrv = rows[i]
         if a + b + c >= 2:
             marks.append(i)
             if last_t is None or day >= shift(last_t, GAP_DAYS):
                 tranches.append({"i": i, "date": day, "price": close, "a": a, "b": b, "c": c,
-                                 "mvrv": mvrv, "fng": f, "drop": drop})
+                                 "mvrv": mvrv, "fng": fng_by_day.get(day), "drop": drop})
                 last_t = day
 
     def fwd(i, horizon):
@@ -3651,6 +4090,8 @@ from html import escape
 from .ui_v51 import _j, _n, _pct, _usd
 
 CSS = """<style>
+header[data-testid="stHeader"],[data-testid="stToolbar"],[data-testid="stDecoration"],.stAppDeployButton{display:none !important}
+[data-testid="stAppViewContainer"] .block-container{padding-top:.8rem !important}
 .rr-kpi small span{display:inline;font-size:inherit;color:inherit}
 .rc-head{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px;margin-top:14px}
 .rc-head>div{background:var(--panel2);border:1px solid var(--line);border-radius:14px;padding:12px 14px}
@@ -3728,7 +4169,7 @@ def compass_card(comp: dict) -> str:
     clk = comp["clock"]
     return _j(
         '<div class="rr rr-card"><h3>بوصلة الدورات</h3>',
-        '<p class="cap">السيولة والاقتصاد والأسواق والذهب وموقع البيتكوين في دورته، في مكان واحد. '
+        '<p class="cap">السيولة والسندات والاقتصاد والأسواق والذهب وموقع البيتكوين في دورته، في مكان واحد. '
         'هذه قراءة للبيئة فقط: دستورك (الجزء العاشر) يُبقي كل شراء وبيع على قواعده في تبويب «اليوم». ليست نصيحة مالية.</p>',
         '<div class="rc-head">',
         f'<div><span>الرياح الكلية للأصول عالية المخاطر</span><b class="rc-{_tone_of(comp["macro_key"])}" style="color:var(--tone)">{escape(comp["macro_ar"])}</b></div>',
@@ -3743,13 +4184,24 @@ def compass_card(comp: dict) -> str:
 
 
 def strip(comp: dict) -> str:
-    """One line on the today tab: the environment around the rules."""
+    """One line on the today tab: the environment around the rules, and bond warnings if any."""
+    bond = next((d for d in comp["macro_dials"] if d["key"] == "bonds"), None)
+    bond_chip = ""
+    if bond:
+        bond_chip = (f'<span class="rc-chip rc-{bond["tone"]}">السندات {escape(bond["state"])}</span>' if bond.get("tone")
+                     else f'<span class="rc-chip">السندات {escape(bond["state"])}</span>')
+    alerts = ""
+    if comp.get("bond_alerts"):
+        alerts = ('<p style="color:var(--warn)">تنبيه من السندات (للمعلومة، لا يغيّر مبالغ دستورك): '
+                  + "، ".join(_isoc(a) for a in comp["bond_alerts"]) + ".</p>")
     return _j(
         '<div class="rr rr-strip"><span>البيئة الآن:</span>',
         f'<span class="rc-chip rc-{_tone_of(comp["macro_key"])}">الرياح {escape(comp["macro_ar"])}</span>',
         f'<span class="rc-chip rc-{_tone_of(comp["value_key"])}">التقييم {escape(comp["value_ar"])}</span>',
+        bond_chip,
         f'<span class="rc-chip">{escape(comp["clock"]["name"])}</span>',
-        f'<p>{_isoc(comp["read"])} التفاصيل في تبويب «الدورات».</p></div>',
+        alerts,
+        f'<p>{_isoc(comp["read"])} التفاصيل في تبويبي «الدورات» و«السندات».</p></div>',
     )
 
 
@@ -3956,7 +4408,10 @@ CYCLE_SOURCES = (
     ("rrp", "الريبو العكسي"), ("ecb", "أصول المركزي الأوروبي"), ("boj", "أصول بنك اليابان"), ("eurusd", "اليورو مقابل الدولار"),
     ("usdjpy", "الدولار مقابل الين"), ("m2", "المعروض النقدي M2"), ("cfnai", "نشاط شيكاغو الوطني"), ("sahm", "قاعدة ساهم"),
     ("t10y3m", "منحنى 10 سنوات − 3 أشهر"), ("t10y2y", "منحنى 10 سنوات − سنتين"), ("claims", "طلبات إعانة البطالة"),
-    ("vix", "مؤشر VIX"), ("spx", "S&P 500"), ("nfci", "الظروف المالية"),
+    ("vix", "مؤشر VIX"), ("spx", "S&P 500"), ("nfci", "الظروف المالية"), ("cu_au", "النحاس ÷ الذهب"),
+    ("alts", "أسعار ETH وSOL وLINK اليومية"), ("curve", "منحنى عوائد الخزانة"), ("move", "تقلب السندات MOVE"),
+    ("credit", "السندات الخطرة ÷ الحكومية"), ("hy", "فارق السندات عالية المخاطر"), ("ig", "فارق الشركات الجيدة"),
+    ("tp", "علاوة المدة"), ("real_hist", "العائد الحقيقي منذ 2015"),
 )
 
 
@@ -3969,15 +4424,982 @@ def cycle_sources(data: dict) -> str:
         last = "—"
         if f is not None and f.payload:
             try:
-                last = str(f.payload[-1][0])[:10]
-            except (TypeError, KeyError, IndexError):
+                series = (f.payload.get("eth") or f.payload.get("10 YR")) if isinstance(f.payload, dict) else f.payload
+                last = str(series[-1][0])[:10]
+            except (TypeError, KeyError, IndexError, AttributeError):
                 last = "—"
         rows.append(f'<tr><td>{escape(label)}</td><td><span class="en" style="font-size:12.5px">{escape(f.source if f else "—")}</span></td>'
                     f'<td>{_n(last)}</td><td><span class="rr-badge {status}">{status_ar.get(status, status)}</span></td></tr>')
     return _j('<div class="rr rr-card"><h3>مصادر تبويب الدورات</h3>',
-              '<p class="cap">بيانات شهرية وأسبوعية تتأخر بطبيعتها: نشاط شيكاغو وM2 وبنك اليابان شهرية، وأصول الفيدرالي والمركزي الأوروبي أسبوعية.</p>',
+              '<p class="cap">بيانات شهرية وأسبوعية تتأخر بطبيعتها: نشاط شيكاغو وM2 وبنك اليابان شهرية، وأصول الفيدرالي والمركزي الأوروبي أسبوعية. '
+              'لكل مصدر من FRED بديل رسمي (الخزانة الأمريكية، الفيدرالي في نيويورك، فيدرالي شيكاغو، مكتب العمل) يُستخدم تلقائياً إذا تعذر الوصول إلى FRED. '
+              'إن بقي مصدر «غير متاح»، فالسبب في «سجل أخطاء المصادر» أسفل الصفحة.</p>',
               '<div style="overflow-x:auto"><table class="rr-t2"><thead><tr><th>البيانات</th><th>المصدر</th><th>آخر قراءة</th><th>الحالة</th></tr></thead>',
               f'<tbody>{"".join(rows)}</tbody></table></div></div>')
+'''
+
+# ======================================================================
+# radar/bonds.py
+# ======================================================================
+_SOURCES['bonds'] = r'''"""The bond market: the price of money and an early read on stress.
+
+Readings: 3-month, 2-, 10- and 30-year Treasury yields and how fast they move; the real 10-year
+yield; the inflation the bond market prices in (10-year breakeven = nominal minus real); the curve
+and its regime (bull/bear steepener/flattener); credit stress (high-yield spread from FRED when
+reachable, otherwise high-yield bond fund ÷ Treasury fund); bond volatility (MOVE); term premium.
+
+The dial scores -2..+2 as a tailwind for risk assets. Alerts are warnings only: the constitution's
+amounts and dates do not change. Thresholds are shared with the Strategy Lab's bond rules, so a
+warning in the app means the same thing as in the test.
+"""
+from __future__ import annotations
+
+from .config import Y10_STRESS
+from .cycles import MISSING, _At, _detail, _dial, _series, pct, score, shift
+from .feed import _payload
+
+REAL_JUMP_BP = 50       # real 10-year up this much in ~3 months
+CREDIT_DROP_PCT = -4.0  # high-yield fund ÷ Treasury fund down this much in ~1 month
+HY_STRESS = 6.0         # high-yield spread, %
+HY_JUMP_BP = 150        # high-yield spread up this much in ~3 months
+MOVE_PANIC = 140        # bond volatility
+
+REGIMES = {
+    "bull_steep": ("انحدار مع هبوط العوائد", "العوائد القصيرة تهبط أسرع: السوق يتوقع خفض الفائدة. يحدث عادة في بداية التيسير أو مع مخاوف التباطؤ."),
+    "bear_steep": ("انحدار مع صعود العوائد", "العوائد الطويلة ترتفع أسرع: قلق من التضخم أو العجز الحكومي يرفع علاوة المدة، وهذا يضغط على الأصول عالية المخاطر."),
+    "bull_flat": ("تسطح مع هبوط العوائد", "العوائد الطويلة تهبط أسرع: بحث عن الأمان ومخاوف على النمو."),
+    "bear_flat": ("تسطح مع صعود العوائد", "العوائد القصيرة ترتفع أسرع: بنك مركزي يشدد السياسة النقدية."),
+    "calm": ("هادئ", "العوائد تحركت أقل من 0.10 نقطة في 3 أشهر: لا رسالة قوية من السندات."),
+}
+
+
+def _chg_bp(series, days):
+    if not series:
+        return None
+    then = _At(series)(shift(series[-1][0], -days))
+    return None if then is None else (series[-1][1] - then) * 100
+
+
+def _curve(data: dict) -> dict:
+    payload = _payload(data, "curve") or {}
+    out = {}
+    for key, name in (("y3m", "3 MO"), ("y2", "2 YR"), ("y10", "10 YR"), ("y30", "30 YR")):
+        rows = payload.get(name) if isinstance(payload, dict) else None
+        out[key] = [(str(d)[:10], float(v)) for d, v in rows or [] if v is not None]
+    if not out["y10"]:
+        out["y10"] = _series(data, "us10y")
+    return out
+
+
+def regime(d2_bp, d10_bp) -> str | None:
+    if d2_bp is None or d10_bp is None:
+        return None
+    if abs(d2_bp) < 10 and abs(d10_bp) < 10:
+        return "calm"
+    bear = (d2_bp + d10_bp) / 2 > 0
+    steep = d10_bp - d2_bp > 0
+    return ("bear" if bear else "bull") + ("_steep" if steep else "_flat")
+
+
+def analyse(data: dict) -> dict:
+    c = _curve(data)
+    now = {k: (v[-1] if v else None) for k, v in c.items()}
+    chg1m = {k: _chg_bp(v, 30) for k, v in c.items()}
+    chg3m = {k: _chg_bp(v, 91) for k, v in c.items()}
+
+    real = _series(data, "real10y")
+    real_now = real[-1] if real else None
+    real_3m = _chg_bp(real, 91)
+
+    # 10-year breakeven inflation, day by day where both yields exist
+    be = []
+    if c["y10"] and real:
+        at_real = _At(real)
+        for d, v in c["y10"]:
+            r = at_real(d)
+            if r is not None and d >= real[0][0]:
+                be.append((d, round(v - r, 3)))
+    be_now = be[-1] if be else None
+    be_3m = _chg_bp(be, 91)
+
+    s2s10 = (now["y10"][1] - now["y2"][1]) if now["y10"] and now["y2"] else None
+    s3m10 = (now["y10"][1] - now["y3m"][1]) if now["y10"] and now["y3m"] else None
+    reg = regime(chg3m["y2"], chg3m["y10"])
+
+    hy = _series(data, "hy")
+    hy_now = hy[-1] if hy else None
+    hy_3m = _chg_bp(hy, 91)
+    ig = _series(data, "ig")
+    ig_now = ig[-1] if ig else None
+    credit = _series(data, "credit")
+    credit_1m = pct(credit[-1][1], _At(credit)(shift(credit[-1][0], -30))) if credit else None
+    credit_3m = pct(credit[-1][1], _At(credit)(shift(credit[-1][0], -91))) if credit else None
+    move = _series(data, "move")
+    move_now = move[-1] if move else None
+    tp = _series(data, "tp")
+    tp_now = tp[-1] if tp else None
+    tp_3m = _chg_bp(tp, 91)
+
+    # ---- dial
+    if hy_now is not None:
+        credit_s = min(score(hy_now[1], (3, 4.5, 6), (1, 0, -1, -2)),
+                       score(hy_3m, (-50, 50, HY_JUMP_BP), (1, 0, -1, -2)) if hy_3m is not None else 1)
+    else:
+        credit_s = score(credit_3m, (-4, -1.5, 1.5, 4), (-2, -1, 0, 1, 2))
+    parts = [(score(real_3m, (-40, -10, 10, 40), (2, 1, 0, -1, -2)), 2),
+             (credit_s, 2),
+             (score(move_now and move_now[1], (80, 110, MOVE_PANIC), (1, 0, -1, -2)), 1)]
+    have = sum(x is not None for x, _ in parts)
+    s = None
+    if have >= 2:
+        from .cycles import wavg
+        s = wavg(parts)
+        if now["y10"] and now["y10"][1] >= Y10_STRESS:
+            s = min(s, -1.5)                       # the constitution's 10-year stress line
+    state = MISSING if s is None else ("تيسير" if s >= 0.75 else "تشديد" if s <= -0.75 else "محايدة")
+    bits = []
+    if real_3m is not None:
+        bits.append("العائد الحقيقي %+.0f نقطة أساس في 3 أشهر" % real_3m)
+    if hy_now is not None:
+        bits.append("فارق السندات الخطرة %.2f%%" % hy_now[1])
+    elif credit_3m is not None:
+        bits.append("السندات الخطرة مقابل الحكومية %+.1f%% في 3 أشهر" % credit_3m)
+    if move_now is not None:
+        bits.append("تقلب السندات %.0f" % move_now[1])
+
+    # ---- alerts (warnings only)
+    alerts = []
+    if now["y10"] and now["y10"][1] >= Y10_STRESS:
+        alerts.append("عائد 10 سنوات %.2f%%، فوق حد الضغط في دستورك (%.2f%%)" % (now["y10"][1], Y10_STRESS))
+    if hy_now is not None and (hy_now[1] >= HY_STRESS or (hy_3m or 0) >= HY_JUMP_BP):
+        alerts.append("فارق السندات عالية المخاطر %.2f%% (%+.0f نقطة أساس في 3 أشهر): الائتمان يضيق" % (hy_now[1], hy_3m or 0))
+    elif credit_1m is not None and credit_1m <= CREDIT_DROP_PCT:
+        alerts.append("السندات عالية المخاطر هبطت %.1f%% مقابل الحكومية في شهر: الائتمان يضيق" % credit_1m)
+    if move_now is not None and move_now[1] >= MOVE_PANIC:
+        alerts.append("تقلب السندات (MOVE) %.0f، في منطقة الذعر" % move_now[1])
+    if real_3m is not None and real_3m >= REAL_JUMP_BP:
+        alerts.append("العائد الحقيقي قفز %+.0f نقطة أساس في 3 أشهر" % real_3m)
+
+    return {
+        "dial": _dial("bonds", "سوق السندات", s, state, _detail(bits, have, 3), ("تشديد", "تيسير")),
+        "now": now, "chg1m": chg1m, "chg3m": chg3m, "curve": c,
+        "real": real_now, "real_3m": real_3m, "real_series": real,
+        "be": be_now, "be_3m": be_3m, "be_series": be,
+        "s2s10": s2s10, "s3m10": s3m10, "regime": reg,
+        "regime_ar": REGIMES[reg] if reg else None,
+        "hy": hy_now, "hy_3m": hy_3m, "ig": ig_now, "credit_1m": credit_1m, "credit_3m": credit_3m,
+        "move": move_now, "tp": tp_now, "tp_3m": tp_3m, "alerts": alerts,
+    }
+
+
+# ------------------------------------------------------------------ for the Strategy Lab
+def stress_flags(days: list[str], real_rows: list, credit_rows: list, move_rows: list) -> tuple[list[bool], str | None]:
+    """For each day: was bond stress on, with the same thresholds as the alerts? Also the first day the
+    rule can be judged (three months after all three inputs exist); before it every flag is False."""
+    real = [(str(d)[:10], float(v)) for d, v in real_rows or []]
+    credit = [(str(d)[:10], float(v)) for d, v in credit_rows or []]
+    move = [(str(d)[:10], float(v)) for d, v in move_rows or []]
+    if not (real and credit and move):
+        return [False] * len(days), None
+    first = shift(max(real[0][0], credit[0][0], move[0][0]), 91)
+    at_r, at_c, at_m = _At(real), _At(credit), _At(move)
+    out = []
+    for d in days:
+        if d < first:
+            out.append(False)
+            continue
+        r_now, r_then = at_r(d), at_r(shift(d, -91))
+        c_now, c_then = at_c(d), at_c(shift(d, -30))
+        m_now = at_m(d)
+        jump = r_now is not None and r_then is not None and (r_now - r_then) * 100 >= REAL_JUMP_BP
+        crack = c_now is not None and bool(c_then) and (c_now / c_then - 1) * 100 <= CREDIT_DROP_PCT
+        panic = m_now is not None and m_now >= MOVE_PANIC
+        out.append(jump or crack or panic)
+    return out, first
+
+
+def real_change_bp(days: list[str], real_rows: list) -> list[float | None]:
+    """Change of the real 10-year yield over the previous ~3 months, in basis points, for each day."""
+    real = [(str(d)[:10], float(v)) for d, v in real_rows or []]
+    if not real:
+        return [None] * len(days)
+    at = _At(real)
+    out = []
+    for d in days:
+        now, then = at(d), at(shift(d, -91))
+        out.append(None if now is None or then is None or d < shift(real[0][0], 91) else (now - then) * 100)
+    return out
+'''
+
+# ======================================================================
+# radar/lab.py
+# ======================================================================
+_SOURCES['lab'] = r'''"""Strategy Lab: well-known, rule-based ways to invest, replayed on bitcoin's daily history.
+
+Every strategy gets the same money: the constitution's monthly amount arrives on the first day of
+each month. Money a strategy does not spend waits as cash at 0% interest (conservative). Every buy
+or sell pays FEE. Nothing looks ahead: each decision uses only closes up to that day.
+
+Two kinds of return, because money arrives over time:
+- money-weighted (IRR): what the money you put in earned per year; the fair way to compare plans;
+- time-weighted: how one dollar left in the strategy grew; used for volatility, drawdown and Sharpe.
+
+These are historical tests of rules, not forecasts and not advice.
+"""
+from __future__ import annotations
+
+import math
+from statistics import pstdev
+
+from .cycles import GAP_DAYS, conditions, shift
+
+FEE = 0.0025          # 0.25% per trade, a typical retail exchange fee
+MONTHLY = 175.0       # the constitution's monthly amount
+PERIODS = (("2015-01-01", "منذ 2015"), ("2018-02-01", "منذ 2018"), ("2021-01-01", "منذ 2021"))
+
+STRATEGIES = {
+    "dca": ("شراء شهري ثابت", "يشتري المبلغ الشهري كاملاً في أول كل شهر مهما كان السعر."),
+    "constitution": ("روح دستورك", "80% من المبلغ يُشترى شهرياً، و20% تُدّخر وتُصرف على 3 دفعات حين تتحقق إشارة الاستسلام "
+                                    "(شرطان من أ وب وج، وبين الدفعات 30 يوماً)."),
+    "mvrv": ("شراء حسب التقييم", "يضاعف الشراء حين MVRV تحت 1، ويخففه فوق 2.5، ويتوقف فوق 3.5 ويدّخر المال."),
+    "trend": ("فلتر الاتجاه (10 أشهر)", "قاعدة Faber: نهاية كل شهر، إن كان السعر فوق متوسط آخر 10 إغلاقات شهرية "
+                                       "يبقى مستثمراً بالكامل، وإلا يبيع كل شيء وينتظر نقداً."),
+    "voltarget": ("استهداف التقلب", "يحدد حجم المركز ليبقى تقلب الحساب قرب 60% سنوياً: مركز أصغر حين يشتد التقلب، "
+                                    "ويعيد الموازنة أسبوعياً."),
+    "takeprofit": ("شراء شهري + جني أرباح القمم", "يشتري شهرياً ما دام MVRV تحت 3، ويبيع 25% عند أول بلوغ لـ 3 ثم 3.5 ثم 4 "
+                                                 "في كل دورة، ويعيد شراء ذلك النقد على 6 أشهر حين ينزل MVRV تحت 1."),
+    "bondbrake": ("دستورك + فرامل السندات", "مثل «روح دستورك»، لكن الدفعة المشروطة تنتظر ما دام في السندات ضغط: قفزة العائد "
+                                            "الحقيقي 0.50 نقطة في 3 أشهر، أو هبوط السندات الخطرة 4% مقابل الحكومية في شهر، أو MOVE فوق 140."),
+    "realtilt": ("شراء حسب العائد الحقيقي", "يشتري 1.5 ضعف المبلغ حين ينخفض العائد الحقيقي لعشر سنوات 0.25 نقطة أو أكثر في 3 أشهر، "
+                                            "ونصفه حين يرتفع بالقدر نفسه، ويدّخر الباقي."),
+}
+BOND_KEYS = ("bondbrake", "realtilt")
+# each bond rule against the strategy it changes
+BOND_BASE = {"bondbrake": "constitution", "realtilt": "dca"}
+
+
+class Account:
+    def __init__(self):
+        self.cash = 0.0
+        self.units = 0.0
+        self.trades = 0
+
+    def buy(self, usd: float, price: float) -> None:
+        usd = min(usd, self.cash)
+        if usd < 1:
+            return
+        self.cash -= usd
+        self.units += usd * (1 - FEE) / price
+        self.trades += 1
+
+    def sell(self, units: float, price: float) -> None:
+        units = min(units, self.units)
+        if units * price < 1:
+            return
+        self.units -= units
+        self.cash += units * price * (1 - FEE)
+        self.trades += 1
+
+    def value(self, price: float) -> float:
+        return self.cash + self.units * price
+
+
+# ------------------------------------------------------------------ strategies
+def _dca():
+    def step(acct, i, ctx):
+        if ctx["new_month"][i]:
+            acct.buy(acct.cash, ctx["close"][i])
+    return step
+
+
+def _mvrv():
+    def step(acct, i, ctx):
+        if not ctx["new_month"][i]:
+            return
+        mv = ctx["mvrv"][i]
+        if mv is None:
+            mult = 1.0
+        elif mv < 1:
+            mult = 2.0
+        elif mv < 1.5:
+            mult = 1.25
+        elif mv < 2.5:
+            mult = 1.0
+        elif mv < 3.5:
+            mult = 0.5
+        else:
+            mult = 0.0
+        acct.buy(MONTHLY * mult, ctx["close"][i])
+    return step
+
+
+def _constitution(brake: bool = False):
+    state = {"last": None, "n": 0, "last_signal": None}
+
+    def step(acct, i, ctx):
+        price, day = ctx["close"][i], ctx["day"][i]
+        reserve_before = acct.cash
+        if ctx["new_month"][i]:
+            acct.buy(MONTHLY * 0.8, price)
+        if ctx["signal"][i]:
+            if state["last_signal"] is None or day > shift(state["last_signal"], 180):
+                state["n"] = 0                      # a new bear market: three fresh tranches
+            state["last_signal"] = day
+            if brake and ctx["bond_stress"][i]:
+                return                              # the tranche waits for calmer bonds
+            if state["n"] < 3 and (state["last"] is None or day >= shift(state["last"], GAP_DAYS)):
+                share = 1 / (3 - state["n"])         # 1/3, then 1/2, then all of the reserve
+                acct.buy(min(acct.cash, reserve_before) * share, price)
+                state["n"] += 1
+                state["last"] = day
+    return step
+
+
+def _trend():
+    state = {"on": False}
+
+    def step(acct, i, ctx):
+        if not ctx["new_month"][i]:
+            return
+        sma = ctx["sma10m"][i]
+        price = ctx["close"][i]
+        state["on"] = sma is None or ctx["prev_month_close"][i] > sma
+        if state["on"]:
+            acct.buy(acct.cash, price)
+        else:
+            acct.sell(acct.units, price)
+    return step
+
+
+def _voltarget(target: float = 0.60):
+    def step(acct, i, ctx):
+        if not (ctx["new_month"][i] or ctx["weekly"][i]):
+            return
+        vol = ctx["vol30"][i]
+        want = 1.0 if not vol else min(1.0, target / vol)
+        price = ctx["close"][i]
+        total = acct.value(price)
+        if total <= 0:
+            return
+        gap = want * total - acct.units * price
+        if abs(gap) / total < 0.10 and not ctx["new_month"][i]:
+            return
+        if gap > 0:
+            acct.buy(gap, price)
+        else:
+            acct.sell(-gap / price, price)
+    return step
+
+
+def _takeprofit():
+    state = {"armed": [3.0, 3.5, 4.0]}
+
+    def step(acct, i, ctx):
+        mv, price = ctx["mvrv"][i], ctx["close"][i]
+        if mv is not None:
+            if mv < 1.5:
+                state["armed"] = [3.0, 3.5, 4.0]
+            while state["armed"] and mv >= state["armed"][0]:
+                state["armed"].pop(0)
+                acct.sell(acct.units * 0.25, price)
+        if ctx["new_month"][i]:
+            if mv is not None and mv < 1:
+                acct.buy(MONTHLY + max(0.0, acct.cash - MONTHLY) / 6, price)
+            elif mv is None or mv < 3:
+                acct.buy(MONTHLY, price)
+    return step
+
+
+def _realtilt():
+    def step(acct, i, ctx):
+        if not ctx["new_month"][i]:
+            return
+        chg = ctx["real_chg"][i]
+        mult = 1.0 if chg is None else (1.5 if chg <= -25 else 0.5 if chg >= 25 else 1.0)
+        acct.buy(MONTHLY * mult, ctx["close"][i])
+    return step
+
+
+BUILDERS = {"dca": _dca, "constitution": _constitution, "mvrv": _mvrv, "trend": _trend,
+            "voltarget": _voltarget, "takeprofit": _takeprofit,
+            "bondbrake": lambda: _constitution(brake=True), "realtilt": _realtilt}
+
+
+# ------------------------------------------------------------------ context and metrics
+def _context(rows: list[tuple], fng: dict[str, float], start: str, bond_inputs: dict | None = None) -> dict | None:
+    """Per-day inputs for all strategies, computed once on the full history, then cut at start."""
+    if len(rows) < 400:
+        return None
+    days = [r[0] for r in rows]
+    closes = [r[1] for r in rows]
+    conds = conditions(rows, fng)
+    signal = [a + b + c >= 2 for a, b, c, _ in conds]
+    # month-end closes and the 10-month average known at the start of each month
+    month_end: dict[str, float] = {}
+    for d, c in zip(days, closes):
+        month_end[d[:7]] = c
+    months = sorted(month_end)
+    sma_at, prev_close_at = {}, {}
+    for k in range(1, len(months)):
+        prior = [month_end[m] for m in months[max(0, k - 10):k]]
+        prev_close_at[months[k]] = month_end[months[k - 1]]
+        sma_at[months[k]] = sum(prior) / len(prior) if len(prior) == 10 else None
+    # 30-day realised volatility, annualised
+    rets = [0.0] + [math.log(closes[i] / closes[i - 1]) for i in range(1, len(closes))]
+    vol30 = [None] * len(closes)
+    for i in range(31, len(closes)):
+        vol30[i] = pstdev(rets[i - 29:i + 1]) * math.sqrt(365)
+    first = next((i for i, d in enumerate(days) if d >= start), None)
+    if first is None or len(days) - first < 180:
+        return None
+    ctx = {"day": days[first:], "close": closes[first:], "mvrv": [r[2] for r in rows][first:],
+           "signal": signal[first:], "vol30": vol30[first:]}
+    n = len(ctx["day"])
+    ctx["new_month"] = [k == 0 or ctx["day"][k][:7] != ctx["day"][k - 1][:7] for k in range(n)]
+    ctx["weekly"] = [k % 7 == 0 for k in range(n)]
+    ctx["sma10m"] = [sma_at.get(d[:7]) for d in ctx["day"]]
+    ctx["prev_month_close"] = [prev_close_at.get(d[:7], c) for d, c in zip(ctx["day"], ctx["close"])]
+    from . import bonds
+    b = bond_inputs or {}
+    ctx["bond_stress"], ctx["bond_first"] = bonds.stress_flags(ctx["day"], b.get("real"), b.get("credit"), b.get("move"))
+    ctx["real_chg"] = bonds.real_change_bp(ctx["day"], b.get("real"))
+    real = b.get("real") or []
+    ctx["real_first"] = shift(str(real[0][0])[:10], 91) if real else None
+    return ctx
+
+
+def xirr(flows: list[tuple[str, float]]) -> float | None:
+    """Annual money-weighted return for dated cash flows (negative = money in)."""
+    if not flows or all(f >= 0 for _, f in flows) or all(f <= 0 for _, f in flows):
+        return None
+    from datetime import date as _d
+    t0 = _d.fromisoformat(flows[0][0])
+    pts = [((_d.fromisoformat(d) - t0).days / 365.0, f) for d, f in flows]
+
+    def npv(rate):
+        return sum(f / (1 + rate) ** t for t, f in pts)
+
+    lo, hi = -0.99, 10.0
+    f_lo, f_hi = npv(lo), npv(hi)
+    if f_lo * f_hi > 0:
+        return None
+    for _ in range(100):
+        mid = (lo + hi) / 2
+        f_mid = npv(mid)
+        if f_lo * f_mid <= 0:
+            hi, f_hi = mid, f_mid
+        else:
+            lo, f_lo = mid, f_mid
+    return (lo + hi) / 2 * 100
+
+
+def run(key: str, ctx: dict) -> dict:
+    acct = Account()
+    step = BUILDERS[key]()
+    values, index, exposure = [], [], []
+    flows = []
+    level = 1.0
+    prev_value = None
+    for i, day in enumerate(ctx["day"]):
+        price = ctx["close"][i]
+        deposit = MONTHLY if ctx["new_month"][i] else 0.0
+        if deposit:
+            acct.cash += deposit
+            flows.append((day, -deposit))
+        step(acct, i, ctx)
+        v = acct.value(price)
+        if prev_value and prev_value > 0:
+            level *= (v - deposit) / prev_value
+        index.append(level)
+        values.append(v)
+        exposure.append(acct.units * price / v if v > 0 else 0.0)
+        prev_value = v
+    flows.append((ctx["day"][-1], values[-1]))
+    daily = [index[k] / index[k - 1] - 1 for k in range(1, len(index)) if index[k - 1] > 0]
+    years = max(len(index) / 365.0, 1e-9)
+    peak, mdd = 0.0, 0.0
+    for x in index:
+        peak = max(peak, x)
+        mdd = min(mdd, x / peak - 1)
+    worst12 = min((index[k] / index[k - 365] - 1 for k in range(365, len(index))), default=None)
+    vol = pstdev(daily) * math.sqrt(365) if len(daily) > 2 else None
+    mean = sum(daily) / len(daily) * 365 if daily else None
+    contributed = -sum(f for _, f in flows[:-1])
+    return {
+        "key": key, "name": STRATEGIES[key][0], "rule": STRATEGIES[key][1],
+        "contributed": contributed, "final": values[-1], "multiple": values[-1] / contributed if contributed else None,
+        "irr": xirr(flows), "twr_cagr": (index[-1] ** (1 / years) - 1) * 100 if index[-1] > 0 else None,
+        "vol": None if vol is None else vol * 100, "sharpe": None if not vol else mean / vol,
+        "max_dd": mdd * 100, "worst_12m": None if worst12 is None else worst12 * 100,
+        "exposure": sum(exposure) / len(exposure) * 100, "cash_end": acct.cash, "trades": acct.trades,
+        "index": [(ctx["day"][k], index[k]) for k in range(0, len(index), 3)] + [(ctx["day"][-1], index[-1])],
+    }
+
+
+def _bond_ready(key: str, ctx: dict) -> bool:
+    """A bond rule is judged only where its inputs cover the period (within four months of its start)."""
+    first = ctx["bond_first"] if key == "bondbrake" else ctx["real_first"]
+    return first is not None and first <= shift(ctx["day"][0], 120)
+
+
+def compare(results: list[dict]) -> list[dict]:
+    by_key = {r["key"]: r for r in results}
+    out = []
+    for key, base in BOND_BASE.items():
+        a, b = by_key.get(key), by_key.get(base)
+        if not a or not b or a["irr"] is None or b["irr"] is None:
+            continue
+        out.append({"key": key, "name": a["name"], "base": b["name"], "d_irr": a["irr"] - b["irr"],
+                    "d_dd": a["max_dd"] - b["max_dd"], "d_final": a["final"] - b["final"],
+                    "d_sharpe": None if a["sharpe"] is None or b["sharpe"] is None else a["sharpe"] - b["sharpe"]})
+    return out
+
+
+def lab(long_rows: list, fng_rows: list, bond_inputs: dict | None = None) -> dict | None:
+    rows = [(str(r[0])[:10], float(r[1]), None if r[2] is None else float(r[2]))
+            for r in long_rows or [] if r and r[1]]
+    rows.sort()
+    fng = {str(d)[:10]: float(v) for d, v in fng_rows or []}
+    out = {}
+    for start, label in PERIODS:
+        ctx = _context(rows, fng, start, bond_inputs)
+        if ctx is None:
+            continue
+        keys = [k for k in STRATEGIES if k not in BOND_KEYS or _bond_ready(k, ctx)]
+        results = [run(k, ctx) for k in keys]
+        stress_days = sum(ctx["bond_stress"])
+        out[start] = {"label": label, "start": ctx["day"][0], "end": ctx["day"][-1], "results": results,
+                      "compare": compare(results), "stress_share": stress_days / len(ctx["day"]) * 100,
+                      "bonds_missing": [STRATEGIES[k][0] for k in BOND_KEYS if k not in keys]}
+    return out or None
+'''
+
+# ======================================================================
+# radar/risk.py
+# ======================================================================
+_SOURCES['risk'] = r'''"""Portfolio risk: how much the portfolio moves, how the coins move together, and what a bad month could cost.
+
+Uses daily closes for BTC (Coin Metrics) and ETH, SOL, LINK (Coin Metrics). Weights come from the
+saved portfolio; without one, from the constitution's target weights. The high-risk sleeve has no
+fixed coin, so it is left out of the model and named as left out.
+These are historical measures, not forecasts.
+"""
+from __future__ import annotations
+
+import math
+from statistics import mean, pstdev
+
+from .v51 import PLAN
+
+MODELLED = ("btc", "eth", "link", "sol")
+NAMES = {"btc": "BTC", "eth": "ETH", "link": "LINK", "sol": "SOL"}
+
+
+def _aligned(series: dict[str, list], days: int = 730) -> tuple[list[str], dict[str, list[float]]]:
+    maps = {k: {d: float(v) for d, v in rows} for k, rows in series.items() if rows}
+    if not maps:
+        return [], {}
+    common = sorted(set.intersection(*(set(m) for m in maps.values())))[-(days + 1):]
+    return common, {k: [m[d] for d in common] for k, m in maps.items()}
+
+
+def _returns(prices: list[float]) -> list[float]:
+    return [prices[i] / prices[i - 1] - 1 for i in range(1, len(prices))]
+
+
+def _cov(a: list[float], b: list[float]) -> float:
+    ma, mb = mean(a), mean(b)
+    return sum((x - ma) * (y - mb) for x, y in zip(a, b)) / len(a)
+
+
+def weights_from(holdings: list[dict] | None) -> tuple[dict[str, float], str, float | None]:
+    """Weights over the modelled coins, where they came from, and the share of the portfolio left out."""
+    hold = {h["key"]: (h.get("value") or 0) + (h.get("cash") or 0) for h in holdings or []}
+    total = sum(hold.values())
+    modelled = sum(hold.get(k, 0) for k in MODELLED)
+    if modelled > 0:
+        return ({k: hold.get(k, 0) / modelled for k in MODELLED}, "portfolio",
+                (1 - modelled / total) * 100 if total else 0.0)
+    t = PLAN["targets"]
+    base = sum(t[k] for k in MODELLED)
+    return {k: t[k] / base for k in MODELLED}, "targets", t["hr"] / sum(t.values()) * 100
+
+
+def analyse(btc: list, alts: dict | None, weights: dict[str, float], value_usd: float | None = None,
+            usdnok: float | None = None) -> dict | None:
+    series = {"btc": btc}
+    for k in ("eth", "link", "sol"):
+        if alts and alts.get(k):
+            series[k] = alts[k]
+    days, px = _aligned(series)
+    if len(days) < 120:
+        return None
+    keys = [k for k in MODELLED if k in px]
+    w_raw = {k: weights.get(k, 0) for k in keys}
+    w_sum = sum(w_raw.values()) or 1
+    w = {k: v / w_sum for k, v in w_raw.items()}
+    rets = {k: _returns(px[k]) for k in keys}
+    last = {k: r[-365:] for k, r in rets.items()}
+
+    assets = []
+    for k in keys:
+        r1 = last[k]
+        p = px[k][-366:]
+        peak, mdd = p[0], 0.0
+        for x in p:
+            peak = max(peak, x)
+            mdd = min(mdd, x / peak - 1)
+        beta = _cov(r1, last["btc"]) / _cov(last["btc"], last["btc"]) if "btc" in last else None
+        assets.append({"key": k, "name": NAMES[k], "weight": w[k] * 100,
+                       "vol_1y": pstdev(r1) * math.sqrt(365) * 100,
+                       "vol_30d": pstdev(rets[k][-30:]) * math.sqrt(365) * 100,
+                       "max_dd_1y": mdd * 100, "beta": beta,
+                       "chg_1y": (px[k][-1] / px[k][-366] - 1) * 100 if len(px[k]) > 366 else None})
+
+    corr = {}
+    for a in keys:
+        for b in keys:
+            sa, sb = pstdev(last[a]), pstdev(last[b])
+            corr[(a, b)] = _cov(last[a], last[b]) / (sa * sb) if sa and sb else None
+
+    port = [sum(w[k] * rets[k][i] for k in keys) for i in range(len(rets["btc"]))]
+    p1 = port[-365:]
+    vol_p = pstdev(p1) * math.sqrt(365)
+    cov = {(a, b): _cov(last[a], last[b]) for a in keys for b in keys}
+    var_p = sum(w[a] * w[b] * cov[(a, b)] for a in keys for b in keys)
+    contrib = {a: (w[a] * sum(w[b] * cov[(a, b)] for b in keys) / var_p * 100) if var_p else None for a in keys}
+    for row in assets:
+        row["risk_share"] = contrib[row["key"]]
+
+    # 30-day results of the same weights over the whole window (overlapping windows)
+    level = [1.0]
+    for r in port:
+        level.append(level[-1] * (1 + r))
+    r30 = [(level[i] / level[i - 30] - 1, days[i]) for i in range(30, len(level))]
+    ordered = sorted(x for x, _ in r30)
+    n5 = max(1, int(len(ordered) * 0.05))
+    var95 = -ordered[n5 - 1] * 100 if ordered else None
+    cvar95 = -mean(ordered[:n5]) * 100 if ordered else None
+    worst, worst_day = min(r30) if r30 else (None, None)
+
+    betas = {a["key"]: a["beta"] for a in assets}
+    stress = []
+    for shock in (-20, -40, -60):
+        move = sum(w[k] * max(-95.0, (betas.get(k) or 1) * shock) for k in keys)
+        stress.append({"btc": shock, "portfolio": move})
+
+    def money(pct):
+        if value_usd is None or pct is None:
+            return None, None
+        usd = value_usd * pct / 100
+        return usd, (usd * usdnok if usdnok else None)
+
+    return {
+        "days": len(days), "from": days[0], "to": days[-1], "assets": assets, "corr": corr, "keys": keys,
+        "vol": vol_p * 100, "var95": var95, "cvar95": cvar95,
+        "worst30": None if worst is None else worst * 100, "worst30_end": worst_day,
+        "stress": [dict(s, usd=money(s["portfolio"])[0], nok=money(s["portfolio"])[1]) for s in stress],
+        "var95_money": money(-var95 if var95 is not None else None),
+        "value_usd": value_usd, "usdnok": usdnok,
+    }
+
+
+def position_size(account: float, risk_pct: float, entry: float, stop: float) -> dict | None:
+    """The fixed-fraction rule: size a trade so hitting the stop loses risk_pct of the account."""
+    if not account or not entry or not stop or stop >= entry or risk_pct <= 0:
+        return None
+    risk_usd = account * risk_pct / 100
+    per_unit = entry - stop
+    units = risk_usd / per_unit
+    size = units * entry
+    return {"risk_usd": risk_usd, "units": units, "size_usd": size, "size_pct": size / account * 100,
+            "stop_pct": per_unit / entry * 100, "target_2r": entry + 2 * per_unit,
+            "capped": size > account}
+'''
+
+# ======================================================================
+# radar/ui_lab.py
+# ======================================================================
+_SOURCES['ui_lab'] = r'''"""HTML for the Strategy Lab tab and the portfolio-risk card. One HTML string per block, no blank lines."""
+from __future__ import annotations
+
+from html import escape
+
+from .ui_cycles import _isoc, _kpis, _t
+from .ui_v51 import _j, _n, _pct, _usd
+
+CSS = """<style>
+.lb-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px;margin-top:12px}
+.lb-s{background:var(--panel2);border:1px solid var(--line);border-radius:14px;padding:14px;display:grid;gap:8px;align-content:start}
+.lb-s.top{border-color:color-mix(in srgb,var(--go) 60%,var(--line))}
+.lb-s .h{display:flex;justify-content:space-between;align-items:center;gap:8px}
+.lb-s .h b{font-size:16px}
+.lb-s p{margin:0;color:var(--muted);font-size:12.5px;line-height:1.6}
+.lb-big{font-size:26px;font-weight:800;line-height:1.1}
+.lb-big small{font-size:12.5px;color:var(--muted);font-weight:500;margin-inline-start:6px}
+.lb-row{display:flex;flex-wrap:wrap;gap:6px}
+.lb-row>span{background:var(--panel);border:1px solid var(--line);border-radius:999px;padding:3px 9px;font-size:12.5px;color:var(--ink)}
+.lb-badges{display:flex;gap:6px;flex-wrap:wrap}
+.lb-badge{font-size:11.5px;font-weight:700;border-radius:999px;padding:2px 9px;background:color-mix(in srgb,var(--go) 20%,transparent);color:var(--go)}
+.lb-badge.dd{background:color-mix(in srgb,var(--steady) 20%,transparent);color:var(--steady)}
+.lb-ev{margin:14px 0 0;padding:0;list-style:none;display:grid;gap:8px}
+.lb-ev li{background:var(--panel2);border:1px solid var(--line);border-radius:12px;padding:10px 12px;font-size:13.5px;line-height:1.7}
+.lb-ev b{color:var(--accent)}
+.rk-corr td,.rk-corr th{text-align:center !important}
+</style>"""
+
+
+def lab_intro() -> str:
+    return _j(
+        '<div class="rr rr-card"><h3>مختبر الاستراتيجيات</h3>',
+        '<p class="cap">ست طرق معروفة للاستثمار وقاعدتان من سوق السندات، أعدنا تشغيلها على تاريخ البيتكوين اليومي. كل طريقة تتلقى المال نفسه: '
+        '175$ في أول كل شهر (مبلغك الشهري)، والمال الذي لا تصرفه يبقى نقداً بلا فائدة، وكل عملية شراء أو بيع تدفع رسوماً 0.25%. '
+        'لا تنظر أي قاعدة إلى المستقبل: كل قرار يستخدم الأسعار حتى يومه فقط.</p>',
+        '<ul class="lb-ev">',
+        '<li><b>عائد المال سنوياً</b> هو المقياس العادل حين يدخل المال شهرياً: كم ربح كل دولار وضعته في السنة، مع احتساب موعد دخوله.</li>',
+        '<li><b>أسوأ هبوط</b> هو أكبر انخفاض من قمة إلى قاع مرّ به الحساب. القاعدة التي لا تستطيع الالتزام بها في هبوط كهذا لا تنفعك مهما كان عائدها.</li>',
+        '<li><b>شارب</b> = العائد مقسوماً على التقلب (بلا فائدة خالية من المخاطر). أعلى = عائد أكثر لكل وحدة مخاطرة.</li>',
+        "</ul></div>",
+    )
+
+
+def _strategy(r: dict, best_irr: bool, best_dd: bool) -> str:
+    badges = ""
+    if best_irr or best_dd:
+        badges = '<div class="lb-badges">' + ('<span class="lb-badge">أعلى عائد على المال</span>' if best_irr else "") + \
+                 ('<span class="lb-badge dd">أقل هبوط</span>' if best_dd else "") + "</div>"
+    irr = _pct(r["irr"]) if r["irr"] is not None else "—"
+    chips = [
+        f'المال ×{r["multiple"]:.1f}' if r["multiple"] else "—",
+        "أسوأ هبوط " + _pct(r["max_dd"], d=0),
+        "شارب " + _t(r["sharpe"], "{:.2f}"),
+        "التقلب " + _pct(r["vol"], signed=False, d=0),
+        "مستثمر " + _pct(r["exposure"], signed=False, d=0) + " من الوقت",
+        f'{r["trades"]} عملية',
+    ]
+    if r.get("worst_12m") is not None:
+        chips.append("أسوأ 12 شهراً " + _pct(r["worst_12m"], d=0))
+    return _j(
+        f'<div class="lb-s{" top" if best_irr else ""}"><div class="h"><b>{escape(r["name"])}</b></div>', badges,
+        f'<div class="lb-big num">{irr}<small>سنوياً على المال</small></div>',
+        f'<p>{_isoc(r["rule"])}</p>',
+        f'<p>دخل {_n(_usd(r["contributed"]))} وأصبح {_n(_usd(r["final"]))}'
+        + (f'، منها {_n(_usd(r["cash_end"]))} نقداً' if r["cash_end"] >= 1 else "") + "</p>",
+        '<div class="lb-row">' + "".join(f"<span>{_isoc(c)}</span>" for c in chips) + "</div></div>",
+    )
+
+
+def lab_results(period: dict | None) -> str:
+    if not period:
+        return ('<div class="rr rr-card"><h3>النتائج</h3><p class="cap">تاريخ البيتكوين الكامل لم يُحمّل بعد. '
+                'يظهر بعد التحديث التالي.</p></div>')
+    res = period["results"]
+    irr_best = max((r for r in res if r["irr"] is not None), key=lambda r: r["irr"], default=None)
+    dd_best = max(res, key=lambda r: r["max_dd"])
+    ordered = sorted(res, key=lambda r: -(r["irr"] if r["irr"] is not None else -1e9))
+    cards = "".join(_strategy(r, r is irr_best, r is dd_best) for r in ordered)
+    return _j(
+        f'<div class="rr rr-card"><h3>النتائج {escape(period["label"])}</h3>',
+        f'<p class="cap">من {_n(period["start"])} إلى {_n(period["end"])}، مرتبة حسب العائد على المال. '
+        'النتائج قبل الضرائب، وفترة واحدة من التاريخ قد لا تتكرر. هذه مقارنة لقواعد وليست نصيحة مالية.</p>',
+        f'<div class="lb-grid">{cards}</div></div>',
+    )
+
+
+def evidence() -> str:
+    return _j(
+        '<div class="rr rr-card"><h3>ما تقوله الأبحاث عن هذه القواعد</h3><ul class="lb-ev">',
+        '<li><b>الشراء الشهري مقابل المبلغ الواحد:</b> أبحاث Vanguard على الأسهم والسندات وجدت أن استثمار المبلغ كله فوراً تفوّق '
+        'على تقسيطه في نحو ثلثي الفترات، لأن المال يبقى في السوق وقتاً أطول. التقسيط يقلل الندم والهبوط، لا العائد المتوقع. '
+        'دخلك الشهري لا يتوفر دفعة واحدة، لذلك الشراء الشهري هنا هو الطريقة الطبيعية لا تنازلاً.</li>',
+        '<li><b>فلتر الاتجاه:</b> قاعدة متوسط 10 أشهر (أو 200 يوم) التي نشرها Mebane Faber هدفها الأساسي تقليل الهبوط الكبير '
+        'وليس التفوق على السوق، ومن عيوبها البيع والشراء المتكرر حين يتذبذب السعر حول المتوسط.</li>',
+        '<li><b>استهداف التقلب:</b> دراسة Moreira وMuir (Journal of Finance) وجدت أن تقليل المخاطرة حين يرتفع التقلب رفع العائد '
+        'المعدّل بالمخاطر في أصول كثيرة، ودراسات لاحقة وجدت أن الفائدة تختلف حسب الفترة لكن تقليل الخسائر الحادة أثبت.</li>',
+        '<li><b>التقييم على السلسلة (MVRV):</b> تاريخياً كانت القيعان تحت 1 والقمم فوق 3، لكن القمم صارت أدنى في كل دورة، '
+        'فقواعد البيع عند حدود ثابتة قد لا تُفعَّل في الدورة التالية.</li>',
+        "</ul></div>",
+    )
+
+
+# ------------------------------------------------------------------ portfolio risk
+def _share(x):
+    if x is None:
+        return "—"
+    x = round(x)
+    return f"{x:.0f}%" if x else "0%"
+
+
+def risk_card(rk: dict | None, source: str, left_out: float | None) -> str:
+    if not rk:
+        return ('<div class="rr rr-card"><h3>مخاطر المحفظة</h3><p class="cap">أسعار ETH وSOL وLINK اليومية لم تُحمّل بعد. '
+                'تظهر بعد التحديث التالي.</p></div>')
+    basis = "أوزان محفظتك المحفوظة" if source == "portfolio" else "الأوزان المستهدفة في دستورك (لا توجد محفظة محفوظة)"
+    vm = rk.get("var95_money") or (None, None)
+    var_note = ""
+    if vm[0] is not None:
+        var_note = _usd(abs(vm[0])) + ((" · " + f"{abs(vm[1]):,.0f} kr") if vm[1] is not None else "")
+    rows = "".join(
+        f'<tr><td>{escape(a["name"])}</td><td>{_n(_pct(a["weight"], signed=False, d=0))}</td>'
+        f'<td>{_n(_pct(a["vol_1y"], signed=False, d=0))}</td><td>{_n(_pct(a["vol_30d"], signed=False, d=0))}</td>'
+        f'<td>{_n(_t(a["beta"], "{:.2f}"))}</td><td>{_n(_share(a["risk_share"]))}</td>'
+        f'<td>{_n(_pct(a["max_dd_1y"], d=0))}</td></tr>' for a in rk["assets"])
+    keys = rk["keys"]
+    names = {"btc": "BTC", "eth": "ETH", "link": "LINK", "sol": "SOL"}
+    corr = "".join(
+        "<tr><th>" + names[a] + "</th>" + "".join(
+            f'<td>{_n(_t(rk["corr"][(a, b)], "{:.2f}"))}</td>' for b in keys) + "</tr>" for a in keys)
+    def stress_row(s):
+        usd = _n(_usd(abs(s["usd"]))) if s["usd"] is not None else "—"
+        nok = _n("{:,.0f} kr".format(abs(s["nok"]))) if s["nok"] is not None else "—"
+        return (f'<tr><td>{_n(_pct(s["btc"], d=0))}</td><td>{_n(_pct(s["portfolio"], d=0))}</td>'
+                f"<td>{usd}</td><td>{nok}</td></tr>")
+
+    stress = "".join(stress_row(s) for s in rk["stress"])
+    excluded = ""
+    if left_out:
+        excluded = f'الحصة عالية المخاطر ({left_out:.0f}%) خارج النموذج لأن عملتها غير محددة. '
+    return _j(
+        '<div class="rr rr-card"><h3>مخاطر المحفظة</h3>',
+        f'<p class="cap">محسوبة على {_isoc(basis)} من أسعار يومية ({_n(rk["from"])} إلى {_n(rk["to"])}). {excluded}'
+        'هذه قياسات تاريخية لما قد يحدث، لا توقعات.</p>',
+        _kpis([
+            ("تقلب المحفظة السنوي", _pct(rk["vol"], signed=False, d=0), "كم تتحرك عادة في سنة"),
+            ("خسارة شهر سيئ (95%)", _pct(-rk["var95"], d=0) if rk["var95"] is not None else "—",
+             (var_note + " · شهر من كل 20 كان أسوأ") if var_note else "شهر من كل 20 كان أسوأ"),
+            ("متوسط أسوأ 5% من الأشهر", _pct(-rk["cvar95"], d=0) if rk["cvar95"] is not None else "—", ""),
+            ("أسوأ 30 يوماً في الفترة", _pct(rk["worst30"], d=0) if rk["worst30"] is not None else "—",
+             ("انتهت " + rk["worst30_end"]) if rk.get("worst30_end") else ""),
+        ]),
+        '<h4>كل عملة</h4><div style="overflow-x:auto"><table class="rr-t2"><thead><tr><th>العملة</th><th>الوزن</th>'
+        '<th>تقلب سنة</th><th>تقلب 30 يوماً</th><th>بيتا لـ BTC</th><th>حصتها من المخاطر</th><th>أسوأ هبوط في سنة</th></tr></thead>',
+        f"<tbody>{rows}</tbody></table></div>",
+        '<p class="rc-note">«حصتها من المخاطر» تبيّن كم تساهم كل عملة في تقلب المحفظة كلها: عملة بوزن 10% قد تحمل 15% من المخاطر '
+        'إذا كانت أكثر تقلباً. «بيتا» = كم تتحرك العملة عادة إذا تحرك البيتكوين 1%.</p>',
+        '<h4>كيف تتحرك العملات معاً (الارتباط خلال سنة)</h4>',
+        '<div style="overflow-x:auto"><table class="rr-t2 rk-corr"><thead><tr><th></th>'
+        + "".join(f"<th>{names[k]}</th>" for k in keys) + f"</tr></thead><tbody>{corr}</tbody></table></div>",
+        '<p class="rc-note">1.00 = تتحرك معاً تماماً. ارتباط فوق 0.8 يعني أن التنويع بين هذه العملات يحمي قليلاً في الهبوط.</p>',
+        '<h4>اختبار الضغط: إذا هبط البيتكوين</h4>',
+        '<div style="overflow-x:auto"><table class="rr-t2"><thead><tr><th>هبوط BTC</th><th>المحفظة تقريباً</th>'
+        f'<th>بالدولار</th><th>بالكرونة</th></tr></thead><tbody>{stress}</tbody></table></div>',
+        '<p class="rc-note">كل عملة تُحرَّك ببيتاها التاريخي. في الذعر الحقيقي يرتفع الارتباط وتكون الخسارة غالباً أكبر.</p></div>',
+    )
+
+
+def sizing_result(ps: dict | None) -> str:
+    if not ps:
+        return ('<div class="rr rr-card" style="padding-top:12px"><p class="cap">أدخل سعر وقف تحت سعر الدخول لحساب حجم المركز.</p></div>')
+    warn = ""
+    if ps["capped"]:
+        warn = '<div class="rc-flags">الحجم المحسوب أكبر من حسابك: الوقف قريب جداً من الدخول، والصفقة تحتاج رافعة مالية.</div>'
+    return _j(
+        '<div class="rr rr-card" style="padding-top:12px">', warn,
+        _kpis([
+            ("المبلغ المعرّض للخسارة", _usd(ps["risk_usd"]), "إذا ضُرب الوقف"),
+            ("حجم المركز", _usd(ps["size_usd"]), _pct(ps["size_pct"], signed=False, d=0) + " من الحساب"),
+            ("الكمية", f'{ps["units"]:.6f}', ""),
+            ("المسافة إلى الوقف", _pct(-ps["stop_pct"], d=1), ""),
+            ("هدف 2R", _usd(ps["target_2r"]), "ربح يساوي ضعف المخاطرة"),
+        ]),
+        '<p class="rc-note">قاعدة الكسر الثابت: حجم الصفقة يُحسب من الوقف، لا العكس. الرسوم والانزلاق السعري ليست ضمن الحساب. '
+        'هذه آلة حاسبة، وليست توصية بالدخول في أي صفقة.</p></div>',
+    )
+'''
+
+# ======================================================================
+# radar/ui_bonds.py
+# ======================================================================
+_SOURCES['ui_bonds'] = r'''"""HTML for the bond-market card, the bond alerts and the lab's verdict on bond rules."""
+from __future__ import annotations
+
+from html import escape
+
+from .ui_cycles import _isoc, _kpis, _t, dial
+from .ui_v51 import _j, _n, _pct
+
+
+def _bp(x):
+    return "—" if x is None else f"{x:+.0f} نقطة أساس"
+
+
+def _y(pair):
+    return _t(pair and pair[1], "{:.2f}", "%")
+
+
+def bond_card(b: dict) -> str:
+    now, c3, c1 = b["now"], b["chg3m"], b["chg1m"]
+    reg = b.get("regime_ar")
+    credit_value, credit_note = "—", ""
+    if b.get("hy"):
+        credit_value = _t(b["hy"][1], "{:.2f}", "%")
+        credit_note = "فارق السندات عالية المخاطر · 3 أشهر " + _bp(b.get("hy_3m"))
+    elif b.get("credit_3m") is not None:
+        credit_value = _pct(b["credit_3m"])
+        credit_note = "صندوق السندات الخطرة مقابل الحكومية، 3 أشهر (بديل الفارق)"
+    move = b.get("move")
+    move_note = ""
+    if move:
+        v = move[1]
+        move_note = "هادئ" if v < 80 else "طبيعي" if v < 110 else "مرتفع" if v < 140 else "ذعر"
+    alerts = ""
+    if b.get("alerts"):
+        alerts = '<div class="rc-flags">تنبيهات السندات: ' + "، ".join(_isoc(a) for a in b["alerts"]) + "</div>"
+    return _j(
+        '<div class="rr rr-card"><h3>سوق السندات</h3>',
+        '<p class="cap">السندات تحدد سعر المال. العائد الحقيقي (بعد التضخم) يحدد جاذبية أصل لا يدفع فائدة مثل البيتكوين، '
+        'وفوارق الائتمان وتقلب السندات تُظهر الضغط غالباً قبل أن تراه الأسهم والعملات المشفرة. '
+        'العلاقة مع البيتكوين ليست ثابتة: انقلبت من عكسية قوية في 2022 إلى موجبة في 2026، فهذه قراءة للظروف لا أداة توقيت.</p>',
+        alerts,
+        f'<div class="rc-dials" style="margin-top:12px">{dial(b["dial"])}</div>',
+        (f'<p class="rc-read"><b>شكل المنحنى في 3 أشهر: {escape(reg[0])}.</b> {_isoc(reg[1])}</p>' if reg else ""),
+        _kpis([
+            ("عائد سنتين", _y(now.get("y2")), "3 أشهر " + _bp(c3.get("y2"))),
+            ("عائد 10 سنوات", _y(now.get("y10")), "3 أشهر " + _bp(c3.get("y10")) + " · شهر " + _bp(c1.get("y10"))),
+            ("عائد 30 سنة", _y(now.get("y30")), "3 أشهر " + _bp(c3.get("y30"))),
+            ("العائد الحقيقي 10 سنوات", _y(b.get("real")), "3 أشهر " + _bp(b.get("real_3m"))),
+            ("التضخم الذي يسعّره السوق (10 سنوات)", _y(b.get("be")), "3 أشهر " + _bp(b.get("be_3m"))),
+            ("منحنى 10 سنوات − سنتين", _t(b.get("s2s10"), "{:+.2f}", "%"), "موجب = طبيعي، سالب = منعكس"),
+            ("منحنى 10 سنوات − 3 أشهر", _t(b.get("s3m10"), "{:+.2f}", "%"), ""),
+            ("الائتمان", credit_value, credit_note),
+            ("فارق الشركات الجيدة", _y(b.get("ig")), "Investment grade" if b.get("ig") else ""),
+            ("تقلب السندات MOVE", _t(move and move[1], "{:.0f}"), move_note + (" · 140 = ذعر" if move else "")),
+            ("علاوة المدة 10 سنوات", _y(b.get("tp")), ("3 أشهر " + _bp(b.get("tp_3m"))) if b.get("tp") else ""),
+        ]),
+        '<p class="rc-note">التضخم الذي يسعّره السوق = عائد 10 سنوات العادي ناقص الحقيقي. علاوة المدة = العائد الإضافي الذي '
+        'يطلبه المستثمرون مقابل الإقراض لمدة طويلة. فارق الشركات الجيدة وعلاوة المدة من FRED فقط، فقد يظهران «—» إذا تعذر الوصول إليه.</p>',
+        "</div>",
+    )
+
+
+def lab_verdict(period: dict | None) -> str:
+    if not period:
+        return ""
+    rows = period.get("compare") or []
+    missing = period.get("bonds_missing") or []
+    if not rows and not missing:
+        return ""
+    lines = []
+    for c in rows:
+        better = c["d_irr"] > 0.05
+        worse = c["d_irr"] < -0.05
+        word = "رفعت" if better else "خفّضت" if worse else "لم تغيّر تقريباً"
+        dd_word = "أصغر" if c["d_dd"] > 0.5 else "أكبر" if c["d_dd"] < -0.5 else "مشابه"
+        lines.append(
+            f'<li><b>{escape(c["name"])}</b> مقابل «{escape(c["base"])}»: قاعدة السندات {word} العائد السنوي على المال '
+            f'({_n(_pct(c["d_irr"], d=2))} نقطة)، وأسوأ هبوط {dd_word} ({_n(_pct(c["d_dd"], d=1))} نقطة)'
+            + (f'، وشارب {_n(_t(c["d_sharpe"], "{:+.2f}"))}' if c["d_sharpe"] is not None else "") + ".</li>")
+    if missing:
+        lines.append("<li>لم تُختبر في هذه الفترة لأن بيانات السندات لا تغطي بدايتها: " + "، ".join(escape(m) for m in missing) + ".</li>")
+    share = period.get("stress_share")
+    note = (f'كان في السندات ضغط في {_n(_pct(share, signed=False, d=0))} من أيام الفترة. '
+            if share is not None and any(c["key"] == "bondbrake" for c in rows) else "")
+    return _j(
+        '<div class="rr rr-card"><h3>هل تساعد قواعد السندات؟</h3>',
+        f'<p class="cap">{note}هذه مقارنة تاريخية لفترة واحدة. أضف قاعدة إلى دستورك فقط إن تحسّنت النتيجة في أكثر من فترة '
+        'ولسبب تفهمه، لا لأن رقماً واحداً ارتفع.</p>',
+        f'<ul class="lb-ev">{"".join(lines)}</ul></div>',
+    )
 '''
 
 
@@ -4040,7 +5462,7 @@ try:
 except Exception:  # noqa: BLE001 - no secrets file is fine
     pass
 
-from radar import config, cycles, feed, store, ui, ui_cycles, ui_v51, v51  # noqa: E402
+from radar import config, cycles, feed, lab, risk, store, ui, ui_bonds, ui_cycles, ui_lab, ui_v51, v51  # noqa: E402
 from radar.cache import DiskCache  # noqa: E402
 from radar.collect import CORE_KEYS, CYCLE_KEYS, collect_all  # noqa: E402
 from radar.engine import MATRIX, cycle_phase, decide  # noqa: E402
@@ -4233,6 +5655,82 @@ def _backtest_store() -> dict:
     return {}
 
 
+def bond_chart(b: dict) -> None:
+    c = b.get("curve") or {}
+    if len(c.get("y10") or []) < 20:
+        return
+    import plotly.graph_objects as go
+
+    end = c["y10"][-1][0]
+    start = cycles.shift(end, -730)
+    fig = go.Figure()
+    lines = (("y2", "سنتان", "#4DA3FF", "solid"), ("y10", "10 سنوات", "#F7931A", "solid"), ("y30", "30 سنة", "#B48CFF", "solid"))
+    for key, name, color, dash in lines:
+        pts = [(d, v) for d, v in c.get(key) or [] if d >= start]
+        if pts:
+            fig.add_trace(go.Scatter(x=[d for d, _ in pts], y=[v for _, v in pts], name=name, mode="lines",
+                                     line=dict(color=color, width=1.6, dash=dash), hovertemplate="%{y:.2f}%<extra>" + name + "</extra>"))
+    for series, name, color in ((b.get("real_series"), "الحقيقي 10 سنوات", "#22D3A0"),
+                                (b.get("be_series"), "التضخم المتوقع", "#93A3B5")):
+        pts = [(d, v) for d, v in series or [] if d >= start]
+        if pts:
+            fig.add_trace(go.Scatter(x=[d for d, _ in pts], y=[v for _, v in pts], name=name, mode="lines",
+                                     line=dict(color=color, width=1.3, dash="dot"), hovertemplate="%{y:.2f}%<extra>" + name + "</extra>"))
+    fig.update_layout(**DARK, height=380, title=_title("عوائد الخزانة الأمريكية والعائد الحقيقي والتضخم المتوقع (%)"),
+                      xaxis=dict(gridcolor="#1F2B38"), yaxis=dict(gridcolor="#1F2B38", ticksuffix="%"))
+    show(fig)
+
+
+def lab_chart(period: dict | None) -> None:
+    if not period:
+        return
+    import plotly.graph_objects as go
+
+    colors = {"dca": "#C9D4DF", "constitution": "#F7931A", "mvrv": "#22D3A0", "trend": "#4DA3FF",
+              "voltarget": "#B48CFF", "takeprofit": "#FFB020", "bondbrake": "#FF5D6C", "realtilt": "#5EE6FF"}
+    fig = go.Figure()
+    for r in period["results"]:
+        fig.add_trace(go.Scatter(x=[d for d, _ in r["index"]], y=[v for _, v in r["index"]], name=r["name"], mode="lines",
+                                 line=dict(color=colors.get(r["key"], "#93A3B5"), width=1.8 if r["key"] == "constitution" else 1.3),
+                                 hovertemplate="%{y:.2f}x<extra>" + r["name"] + "</extra>"))
+    fig.update_layout(**DARK, height=420, title=_title("نمو دولار واحد بقي في كل استراتيجية (مقياس لوغاريتمي)"),
+                      xaxis=dict(gridcolor="#1F2B38"), yaxis=dict(type="log", gridcolor="#1F2B38", ticksuffix="x"))
+    show(fig)
+
+
+def run_lab(data: dict) -> dict | None:
+    long_rows = feed._payload(data, "btc_long")
+    fng_all = feed._payload(data, "fng_all")
+    if not long_rows:
+        return None
+    bond_inputs = {"real": feed._payload(data, "real_hist"), "credit": feed._payload(data, "credit"),
+                   "move": feed._payload(data, "move")}
+    stamp = tuple((v[-1][0], len(v)) if v else None for v in bond_inputs.values())
+    key = ("lab", long_rows[-1][0], len(long_rows), fng_all[-1][0] if fng_all else None, stamp)
+    store_ = _backtest_store()
+    if key not in store_:
+        for old in [k for k in store_ if k and k[0] == "lab"]:
+            store_.pop(old)
+        store_[key] = lab.lab(long_rows, fng_all or [], bond_inputs)
+    return store_[key]
+
+
+def sizing_tool(default_account: float | None, price: float | None) -> None:
+    with st.expander("حاسبة حجم الصفقة (قاعدة المخاطرة الثابتة)"):
+        a, b = st.columns(2)
+        with a:
+            account = st.number_input("حجم الحساب ($)", min_value=0.0, value=float(round(default_account or 10_000)),
+                                      step=100.0, format="%.0f")
+            entry = st.number_input("سعر الدخول ($)", min_value=0.0, value=float(round(price or 50_000)), step=100.0,
+                                    format="%.0f")
+        with b:
+            risk_pct = st.number_input("المخاطرة في الصفقة (% من الحساب)", min_value=0.1, value=1.0, step=0.25,
+                                       format="%.2f")
+            stop = st.number_input("سعر وقف الخسارة ($)", min_value=0.0, value=float(round((price or 50_000) * 0.9)),
+                                   step=100.0, format="%.0f")
+        html(ui_lab.sizing_result(risk.position_size(account, risk_pct, entry, stop)))
+
+
 def run_backtest(data: dict) -> dict | None:
     """The full replay takes a fraction of a second; it is kept until new history arrives."""
     long_rows = feed._payload(data, "btc_long")
@@ -4242,7 +5740,8 @@ def run_backtest(data: dict) -> dict | None:
     key = (long_rows[-1][0], len(long_rows), fng_all[-1][0] if fng_all else None, len(fng_all or []))
     store_ = _backtest_store()
     if key not in store_:
-        store_.clear()
+        for old in [k for k in store_ if k and k[0] != "lab"]:
+            store_.pop(old)
         store_[key] = cycles.backtest(long_rows, fng_all or [])
     return store_[key]
 
@@ -4377,6 +5876,7 @@ def portfolio_form(current: dict | None) -> None:
 html(ui.CSS)
 html(ui_v51.CSS)
 html(ui_cycles.CSS)
+html(ui_lab.CSS)
 for _flag, _mode in (("bridge_save", "save"), ("bridge_clear", "clear")):
     if st.session_state.get(_flag):
         bridge(_mode, st.session_state.pop(_flag) if _mode == "save" else "")
@@ -4416,12 +5916,19 @@ def dashboard() -> None:
     derivs = derivs_f.payload if derivs_f and derivs_f.ok else None
     cyc = cycles.build(data, ctx, res["feed"], stables, feed.cpi_months(data), prices)
     bt = run_backtest(data)
+    lab_out = run_lab(data)
+    alts_f = data.get("alts")
+    weights, w_source, left_out = risk.weights_from(res["holdings"] if portfolio else None)
+    port_value = res["summary"].get("value_usd") if portfolio else None
+    rk = risk.analyse(cyc["btc"], alts_f.payload if alts_f and alts_f.ok else None, weights,
+                      port_value, res["summary"].get("usdnok"))
     loading = [k for k in CYCLE_KEYS if data.get(k) is not None and data[k].error == "still loading"]
 
     with head:
         html(ui.header(data, now))
 
-    tabs = st.tabs(["اليوم", "محفظتي", "الدورات", "خريطة الأسعار", "مؤشرات المحترفين", "اختبار تاريخي", "الرسوم", "المصادر"])
+    tabs = st.tabs(["اليوم", "محفظتي", "الدورات", "السندات", "مختبر الاستراتيجيات", "اختبار تاريخي", "خريطة الأسعار",
+                    "مؤشرات المحترفين", "الرسوم", "المصادر"])
     with tabs[0]:
         html(ui_v51.rule_card(res["rules"], res["feed"], ctx.get("price")))
         html(ui_cycles.strip(cyc["compass"]))
@@ -4434,6 +5941,8 @@ def dashboard() -> None:
     with tabs[1]:
         html(ui_v51.portfolio_card(res["summary"], res["holdings"], res["feed"], bool(portfolio)))
         portfolio_form(portfolio)
+        html(ui_lab.risk_card(rk, w_source, left_out))
+        sizing_tool(port_value, ctx.get("price"))
     with tabs[2]:
         if loading:
             st.caption(f"ما زالت {len(loading)} من مصادر الدورات تُحمّل للمرة الأولى، وتظهر تلقائياً خلال دقيقتين.")
@@ -4451,8 +5960,23 @@ def dashboard() -> None:
         html(ui_cycles.miners_card(cyc["miners"]))
         miners_chart(cyc["miners"])
     with tabs[3]:
-        html(ui_v51.levels_card(res["levels"]))
+        html(ui_bonds.bond_card(cyc["bonds"]))
+        bond_chart(cyc["bonds"])
     with tabs[4]:
+        html(ui_lab.lab_intro())
+        if lab_out:
+            starts = list(lab_out)
+            pick = st.radio("الفترة", starts, index=0, horizontal=True, key="lab_period",
+                            format_func=lambda k: lab_out[k]["label"])
+            html(ui_lab.lab_results(lab_out.get(pick)))
+            html(ui_bonds.lab_verdict(lab_out.get(pick)))
+            lab_chart(lab_out.get(pick))
+        else:
+            html(ui_lab.lab_results(None))
+        html(ui_lab.evidence())
+    with tabs[6]:
+        html(ui_v51.levels_card(res["levels"]))
+    with tabs[7]:
         html(ui_v51.pro_kpis(res["feed"], ctx, stables, derivs))
         left, right = st.columns(2, gap="medium")
         with left:
@@ -4471,7 +5995,7 @@ def dashboard() -> None:
         if bt:
             with st.expander(f"كل الدفعات ({len(bt['tranches'])})"):
                 html(ui_cycles.tranche_table(bt))
-    with tabs[6]:
+    with tabs[8]:
         realized_chart(rows)
         price_chart(ctx)
         fng = data.get("fng_hist")
@@ -4480,7 +6004,7 @@ def dashboard() -> None:
         etf = data.get("etf")
         bars_chart((etf.payload or [])[-90:] if etf and etf.ok else [], "صافي تدفق صناديق BTC الفورية اليومي (مليون $)",
                    "M$", scale=1e-6, red_below=0)
-    with tabs[7]:
+    with tabs[9]:
         html(ui_v51.feed_sources(res["feed"], data))
         html(ui_cycles.cycle_sources(data))
         with st.expander("كيف تُحسب الإشارة · Methodology"):
