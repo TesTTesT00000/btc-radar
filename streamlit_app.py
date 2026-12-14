@@ -2374,7 +2374,12 @@ PLAN = {
     "freeze_pct": 15, "tax_pct": 22, "rebalance_pts": 5, "hr_buy_at": 150,
     "monthly": 175, "tranche": 300, "tranches": 3,
     "sol_review": "2027-06-30", "hy_stress": 4.5, "hy_crisis": 6.0, "y10_stress": 5.25,
+    # Part 4: the monthly buy runs 12 months (175 x 12 = 2,100). Part 4 rule 2 and the review list:
+    # caps are enforced at the quarterly review (March, June, September, December), not on any day.
+    "dca_months": 12, "review_months": (3, 6, 9, 12), "manual_check_days": 7,
 }
+
+REVIEW_MONTH_AR = {3: "مارس", 6: "يونيو", 9: "سبتمبر", 12: "ديسمبر"}
 
 ASSETS = (
     {"k": "btc", "id": "bitcoin", "name": "BTC"},
@@ -2392,7 +2397,13 @@ PORTFOLIO_FIELDS = (
     "link_units", "link_cost", "link_done", "link_peak",
     "sol_units", "sol_cost", "sol_done", "sol_peak",
     "hr_value", "hr_cost", "hr_cash", "hr_done",
+    # Set by the app, not typed: the day a stop switched on (the 3x sale, or 2x for the sleeve),
+    # the sleeve's highest saved value since then, and the last weekly manual check.
+    "btc_stop_from", "eth_stop_from", "link_stop_from", "sol_stop_from", "hr_stop_from", "hr_peak",
+    "manual_check",
 )
+
+STOP_LEVEL = {"btc": 3, "eth": 3, "link": 3, "sol": 3, "hr": 2}
 
 
 # ------------------------------------------------------------------ helpers
@@ -2600,9 +2611,42 @@ def feed_stats(feed: list[dict], months: list[dict], now: datetime | None = None
 
 
 # ------------------------------------------------------------------ portfolio
-def holdings(portfolio: dict | None, prices: dict, fs: dict | None) -> list[dict]:
-    """Per asset: value and weight against target and cap, next exit level, NOK tax, trailing stop."""
+def _daily(series) -> list[tuple[str, float]]:
+    out = []
+    for row in series or []:
+        try:
+            d, v = str(row[0])[:10], num(row[1])
+        except (TypeError, IndexError):
+            continue
+        if is_day(d) and v is not None and v > 0:
+            out.append((d, v))
+    out.sort()
+    return out
+
+
+def _stop(k: str, p: dict, daily: list, px, value):
+    """Trailing stop as Part 5 measures it: from the highest DAILY close (UTC) since the stop switched on,
+    checked against the last daily close. The live price is used only when no daily close exists.
+
+    Returns (peak, reference price, basis): basis is 'close', 'live' or 'manual' (the high-risk sleeve,
+    whose value is typed in)."""
+    saved = num(p.get(k + "_peak")) or 0
+    if k == "hr":
+        return max(saved, value or 0) or None, value, "manual"
+    if not daily:
+        return max(saved, px or 0) or None, px, "live"
+    since = str(p.get(k + "_stop_from") or "")
+    hist = [v for d, v in daily if d >= since] if is_day(since) else []
+    last = daily[-1][1]
+    return max(saved, max(hist) if hist else 0, last), last, "close"
+
+
+def holdings(portfolio: dict | None, prices: dict, fs: dict | None, closes: dict | None = None) -> list[dict]:
+    """Per asset: value and weight against target and cap, next exit level, NOK tax, trailing stop.
+
+    closes: daily closes per asset key ({"btc": [[day, close], ...], "eth": ...}) for the trailing stop."""
     p, fs = portfolio or {}, fs or {}
+    closes = {k: _daily(v) for k, v in (closes or {}).items()}
     nok = num(fs.get("usdnok"))
     hr_cash = num(p.get("hr_cash")) or 0
     base = []
@@ -2640,11 +2684,9 @@ def holdings(portfolio: dict | None, prices: dict, fs: dict | None) -> list[dict
             sell_value = sell_units * px if px else None
             sell_cost = sell_units * avg if avg else None
         gain = sell_value - sell_cost if sell_value is not None and sell_cost is not None else None
-        stop_on = done >= (2 if k == "hr" else 3)
-        btc_close = num(fs.get("close")) if k == "btc" else None
-        peak = max(num(p.get(k + "_peak")) or 0, btc_close or 0, px or 0)
+        stop_on = done >= STOP_LEVEL[k]
+        peak, ref, basis = _stop(k, p, closes.get(k), px, value)
         stop = peak * (1 - PLAN["stop_pct"][k] / 100) if stop_on and peak else None
-        ref = btc_close if btc_close else px
         cap = PLAN["caps"][k]
 
         def money_round(x):
@@ -2666,7 +2708,9 @@ def holdings(portfolio: dict | None, prices: dict, fs: dict | None) -> list[dict
             "sell_value": None if sell_value is None else rint(sell_value),
             "tax_nok": rint(gain * PLAN["tax_pct"] / 100 * nok) if gain is not None and gain > 0 and nok else 0,
             "stop_on": stop_on, "stop_price": None if stop is None else rint(stop),
-            "stop_hit": stop is not None and ref is not None and ref < stop,
+            "stop_hit": stop is not None and ref is not None and ref > 0 and ref < stop,
+            "stop_peak": None if not stop_on or not peak else money_round(peak), "stop_basis": basis,
+            "stop_from": str(p.get(k + "_stop_from") or "") or None,
         })
     return out
 
@@ -2689,15 +2733,37 @@ def port_sum(hold: list[dict], fs: dict | None, portfolio: dict | None) -> dict:
     }
 
 
-def dca_split(hold: list[dict], portfolio: dict | None) -> list[dict]:
-    """Part 4: default split by target weights; an asset 5+ points under target takes the whole payment.
-    The high-risk sleeve is outside that exception (engineering rule 3 fixes its share on purpose)."""
+def months_between(start: str, today: str) -> int:
+    """Whole months from start to today (a month counts once its day of month is reached)."""
+    s, t = date.fromisoformat(start), date.fromisoformat(today)
+    return (t.year - s.year) * 12 + (t.month - s.month) - (1 if t.day < s.day else 0)
+
+
+def dca_schedule(portfolio: dict | None, now: datetime | None = None) -> dict:
+    """Part 4 rule 1: 12 monthly buys from the constitution's start date."""
     p = portfolio or {}
-    monthly = num(p.get("monthly")) or PLAN["monthly"]
+    start = str(p.get("start_date") or "")
+    if not is_day(start):
+        return {"month": None, "end": None, "done": False}
+    today = _today(now)
+    n = PLAN["dca_months"]
+    end = add_months(start, n)
+    month = max(0, months_between(start, today)) + 1
+    return {"month": min(month, n), "end": end, "done": today >= end}
+
+
+def dca_split(hold: list[dict], portfolio: dict | None, now: datetime | None = None) -> list[dict]:
+    """Part 4: default split by target weights; an asset 5+ points under target takes the whole payment.
+    The high-risk sleeve is outside that exception (engineering rule 3 fixes its share on purpose).
+    After the 12 monthly buys the monthly column is zero."""
+    p = portfolio or {}
+    finished = dca_schedule(portfolio, now)["done"]
+    monthly = 0 if finished else (num(p.get("monthly")) or PLAN["monthly"])
     tranche = num(p.get("tranche")) or PLAN["tranche"]
     total = sum((h["value"] or 0) + (h["cash"] or 0) for h in hold)
-    under = sorted((h for h in hold if total > 0 and h["key"] != "hr" and h["gap_pts"] is not None
-                    and h["gap_pts"] <= -PLAN["rebalance_pts"]), key=lambda h: h["gap_pts"])
+    under = [] if finished else sorted(
+        (h for h in hold if total > 0 and h["key"] != "hr" and h["gap_pts"] is not None
+         and h["gap_pts"] <= -PLAN["rebalance_pts"]), key=lambda h: h["gap_pts"])
     pick = under[0] if under else None
     hr_cash = num(p.get("hr_cash")) or 0
     out = []
@@ -2705,9 +2771,12 @@ def dca_split(hold: list[dict], portfolio: dict | None) -> list[dict]:
         default = monthly * PLAN["targets"][a["k"]] / 100
         amount = (monthly if pick["key"] == a["k"] else 0) if pick else default
         note = ""
-        if a["k"] == "hr":
+        if a["k"] == "hr" and (not finished or hr_cash >= PLAN["hr_buy_at"]):
             note = "بلغ النقد 150$: اشترِ الخانة دفعة واحدة" if hr_cash + amount >= PLAN["hr_buy_at"] else "يُحفظ نقداً بالكرونة"
-        rule = ("استثناء الـ5 نقاط: الدفعة كاملة" if pick["key"] == a["k"] else "") if pick else "التوزيع الافتراضي"
+        if finished:
+            rule = "اكتمل الشراء الدوري (12 شهراً)"
+        else:
+            rule = ("استثناء الـ5 نقاط: الدفعة كاملة" if pick["key"] == a["k"] else "") if pick else "التوزيع الافتراضي"
         out.append({"asset": a["name"], "key": a["k"], "amount": r2(amount),
                     "tranche_amount": r2(tranche * PLAN["targets"][a["k"]] / 100), "rule": rule, "note": note})
     return out
@@ -2779,7 +2848,12 @@ def rules(fs: dict | None, stables: dict | None, portfolio: dict | None, hold: l
 
     reach = [h for h in hold if h["level_reached"]]
     hit = [h for h in hold if h["stop_hit"]]
-    over = [h for h in hold if h["over_cap"]]
+    over_all = [h for h in hold if h["over_cap"]]
+    review = next_review(today)
+    # A cap is enforced only at the quarterly review; on other days it is a note, not the rule to act on.
+    over = over_all if review["this_month"] else []
+    dca = dca_schedule(p, now)
+    note = ""
     if gates_ok is False:
         key, title, tone = "gates", "أوقف كل شراء جديد", "bad"
         text = "بوابة من بوابات البقاء غير محققة (الإيقاف الشخصي). إذا احتجت المال، يُباع بالترتيب: عالية المخاطر، ثم SOL، ثم LINK، ثم ETH، ثم BTC."
@@ -2801,6 +2875,8 @@ def rules(fs: dict | None, stables: dict | None, portfolio: dict | None, hold: l
         key, tone = "cap", "warn"
         title = "تجاوز سقف: " + "، ".join(h["asset"] for h in over)
         text = "في المراجعة الربعية يُباع الفائض حتى يعود الأصل لوزنه المستهدف، والحصيلة إلى BTC. هذا حدث ضريبي، فسجّله."
+        note = (f"هذا شهر مراجعة ربعية ({review['label']}): اختر يوماً واحداً منه واقرأ الوزن فيه. "
+                "إن بقي فوق السقف في ذلك اليوم يُباع الفائض، وإن نزل إلى السقف أو تحته فلا بيع.")
     elif tranche == "due":
         key, tone = "tranche", "good"
         title = f"الدفعة المشروطة رقم {done + 1:g} مستحقة"
@@ -2811,10 +2887,26 @@ def rules(fs: dict | None, stables: dict | None, portfolio: dict | None, hold: l
     elif tranche == "deadline":
         key, title, tone = "deadline", "انتهت مهلة الانتظار", "mid"
         text = "لم تتحقق الإشارة خلال 18 شهراً. قاعدتك: يُضخ المبلغ المتبقي شراءً دورياً على 6 أشهر."
+    elif dca["done"]:
+        key, title, tone = "hold", "الاحتفاظ فقط", "mid"
+        text = ("اكتملت أشهر الشراء الدوري الاثنا عشر. لا قاعدة أعلى مفعّلة: لا شراء ولا بيع حتى تتفعّل قاعدة "
+                "من قواعدك.")
     else:
         key, title, tone = "dca", "الشراء الدوري فقط", "mid"
         text = "لا قاعدة أعلى مفعّلة. الشراء الدوري يستمر في موعده بغض النظر عن السعر أو الأخبار."
 
+    # Lower rules that also apply today: shown under the top rule so none is hidden by the priority order.
+    also = []
+    if tranche == "due" and key not in ("tranche", "gates", "thesis"):
+        also.append(f"الدفعة المشروطة رقم {done + 1:g} مستحقة أيضاً ({count:g} من 3 شروط)، وتُنفَّذ إلى جانب القاعدة أعلاه"
+                    + ("، فالتجميد يمنع البيع غير المجدول فقط." if key == "freeze" else "."))
+    if over_all and not over:
+        names = "، ".join(f"{h['asset']} {h['weight']:g}% (السقف {h['cap']:g}%)" for h in over_all)
+        also.append(f"فوق السقف: {names}. لا بيع الآن، فالسقف يُطبَّق في المراجعة الربعية القادمة ({review['label']}). "
+                    "يُقرأ الوزن في يوم المراجعة نفسه.")
+
+    last_check = str(p.get("manual_check") or "") if p else ""
+    check_days = (date.fromisoformat(today) - date.fromisoformat(last_check)).days if is_day(last_check) else None
     sol_days = (date.fromisoformat(PLAN["sol_review"]) - date.fromisoformat(today)).days
     b_price = f"${fs['b_trigger_price']:,}" if fs.get("b_trigger_price") else "—"
     return {
@@ -2830,8 +2922,48 @@ def rules(fs: dict | None, stables: dict | None, portfolio: dict | None, hold: l
         "thesis_1": t1, "thesis_2": t2, "thesis_3": t3, "thesis_on": thesis, "thesis_count": sum((t1, t2, t3)),
         "freeze_on": bool(frz), "freeze_asset": frz or "",
         "action_key": key, "action_title": title, "action_text": text, "tone": tone,
+        "action_note": note, "also": also,
+        "review_this_month": review["this_month"], "next_review": review["month"], "next_review_label": review["label"],
+        "cap_pending": [h["asset"] for h in over_all] if not over else [],
+        "dca_month": dca["month"], "dca_end": dca["end"], "dca_done": dca["done"],
+        "manual_check": last_check if is_day(last_check) else None, "manual_days": check_days,
+        "manual_due": check_days is None or check_days > PLAN["manual_check_days"],
         "sol_review_days": sol_days, "as_of": fs["close_date"],
     }
+
+
+def stamp_portfolio(old: dict | None, new: dict, today: str) -> dict:
+    """Bookkeeping the app does when the portfolio is saved, so the reader never types it:
+    the day each trailing stop switched on (its exit level was recorded as sold), the high-risk sleeve's
+    highest saved value since then, and the fields the form does not show (manual peaks, last manual check)."""
+    old, out = dict(old or {}), dict(new)
+    for k, level in STOP_LEVEL.items():
+        was, now_ = num(old.get(k + "_done")) or 0, num(out.get(k + "_done")) or 0
+        if now_ >= level:
+            # switched on in this save: today; already on: keep its day (empty for portfolios saved before this field)
+            out[k + "_stop_from"] = today if was < level else (old.get(k + "_stop_from") or "")
+        else:
+            out.pop(k + "_stop_from", None)
+        if k != "hr" and old.get(k + "_peak") is not None and now_ >= level:
+            out[k + "_peak"] = old[k + "_peak"]
+    if (num(out.get("hr_done")) or 0) >= STOP_LEVEL["hr"]:
+        restart = (num(old.get("hr_done")) or 0) < STOP_LEVEL["hr"]
+        out["hr_peak"] = max(0 if restart else (num(old.get("hr_peak")) or 0), num(out.get("hr_value")) or 0)
+    else:
+        out.pop("hr_peak", None)
+    if old.get("manual_check") and not out.get("manual_check"):
+        out["manual_check"] = old["manual_check"]
+    return out
+
+
+def next_review(today: str) -> dict:
+    """The quarterly review month holding today, or the next one (March, June, September, December)."""
+    d = date.fromisoformat(today)
+    if d.month in PLAN["review_months"]:
+        m, y, this = d.month, d.year, True
+    else:
+        m, y, this = next(x for x in PLAN["review_months"] if x > d.month), d.year, False
+    return {"this_month": this, "month": f"{y}-{m:02d}", "label": f"{REVIEW_MONTH_AR[m]} {y}"}
 
 
 def levels(btc: dict, fs: dict | None, hold: list[dict]) -> list[dict]:
@@ -2864,13 +2996,18 @@ def levels(btc: dict, fs: dict | None, hold: list[dict]) -> list[dict]:
     return out
 
 
-def evaluate(feed, months, stables, portfolio, prices, btc, now=None) -> dict:
-    """Run everything once; the UI reads this dict."""
+def evaluate(feed, months, stables, portfolio, prices, btc, now=None, alt_closes: dict | None = None) -> dict:
+    """Run everything once; the UI reads this dict.
+
+    alt_closes: daily closes of ETH, SOL and LINK ({"eth": [[day, close], ...], ...}) for their trailing stops;
+    BTC's come from the feed itself."""
     fs = feed_stats(feed, months, now)
-    hold = holdings(portfolio, prices, fs)
+    closes = {"btc": [[r.get("date"), r.get("close")] for r in feed or [] if isinstance(r, dict)]}
+    closes.update({k: v for k, v in (alt_closes or {}).items() if k in ("eth", "sol", "link")})
+    hold = holdings(portfolio, prices, fs, closes)
     return {
         "feed": fs, "holdings": hold, "summary": port_sum(hold, fs, portfolio),
-        "dca": dca_split(hold, portfolio), "rules": rules(fs, stables, portfolio, hold, prices, now),
+        "dca": dca_split(hold, portfolio, now), "rules": rules(fs, stables, portfolio, hold, prices, now),
         "levels": levels(btc, fs, hold),
     }
 '''
@@ -3058,6 +3195,12 @@ CSS = """<style>
 .rr-lv li.sell{border-inline-start-color:var(--warn)}.rr-lv li.buy{border-inline-start-color:var(--go)}.rr-lv li.kill{border-inline-start-color:var(--stop)}
 .rr-lv li.now{background:var(--panel2);border:2px solid var(--ink);border-radius:12px;font-weight:700}
 .rr-lv li span:last-child{text-align:left;color:var(--muted)}
+.rr-rule p.x.rr-note{font-size:14.5px;color:var(--muted)}
+.rr-also{margin-top:12px;padding:12px 14px;border-radius:12px;background:var(--panel2);border:1px dashed var(--line);font-size:14.5px;line-height:1.7}
+.rr-also b{color:var(--ink)}.rr-also ul{margin:6px 0 0;padding-inline-start:20px}
+.rr-kpi b small{display:block;color:var(--muted);font-size:12px;font-weight:500;margin-top:2px}
+.rr-check{background:var(--panel2);border:1px solid var(--line);border-radius:14px;padding:12px 14px;margin-top:10px}
+.rr-check b{font-size:14.5px}.rr-check ul{margin:6px 0 0;padding-inline-start:20px;color:var(--muted);font-size:13.5px;line-height:1.7}
 @media (max-width:640px){.rr-rule{padding:18px}.rr-t2{font-size:13px}.rr-t2 td,.rr-t2 th{padding:8px 3px}.rr-lv li{grid-template-columns:88px minmax(0,1fr) 58px;padding:9px 6px}}
 </style>"""
 
@@ -3104,18 +3247,31 @@ def rule_card(ru: dict | None, fs: dict | None, price) -> str:
         return ('<div class="rr rr-rule rr-tone-mid"><div class="rr-eyebrow">دستورك V5.1</div>'
                 '<div class="t">البيانات اليومية غير متاحة الآن</div>'
                 '<p class="x">لا يمكن تقييم الشروط أ وب وج بدون إغلاق Coin Metrics والخوف والطمع. جرّب «تحديث الآن».</p></div>')
+    if ru.get("dca_month") is None:
+        dca = "أدخل تاريخ البدء"
+    elif ru.get("dca_done"):
+        dca = "اكتمل (12 من 12)"
+    else:
+        dca = f'الشهر {_n(ru["dca_month"])} من {_n(12)}<small>حتى {_n(ru["dca_end"])}</small>'
     facts = [
         ("الدفعات المشروطة المنفذة", _n(format(ru["tranches_done"], "g")) + " من " + _n(format(ru["tranches_total"], "g"))),
         ("حالة الدفعة التالية", escape(ru["tranche_text"])),
         ("أقرب موعد للدفعة التالية", _n(ru["next_tranche_date"] or "—")),
         ("المهلة القصوى (18 شهراً)", _n(ru["deadline_date"] or "أدخل تاريخ البدء")),
+        ("الشراء الدوري (12 شهراً)", dca),
+        ("المراجعة الربعية", "هذا الشهر" if ru.get("review_this_month") else escape(ru.get("next_review_label") or "—")),
     ]
     kpi = "".join(f'<div class="rr-kpi"><span>{escape(a)}</span><b style="font-size:16px">{b}</b></div>' for a, b in facts)
+    note = f'<p class="x rr-note">{_iso(ru["action_note"])}</p>' if ru.get("action_note") else ""
+    also = ""
+    if ru.get("also"):
+        items = "".join(f"<li>{_iso(t)}</li>" for t in ru["also"])
+        also = f'<div class="rr-also"><b>وأيضاً اليوم</b><ul>{items}</ul></div>'
     return _j(
         f'<section class="rr rr-rule rr-tone-{ru["tone"]}">',
         '<div class="rr-eyebrow">أعلى قاعدة مفعّلة الآن حسب تسلسل الأولويات (الجزء السابع)</div>',
         f'<div class="t">{escape(ru["action_title"])}</div>',
-        f'<p class="x">{_iso(ru["action_text"])}</p>',
+        f'<p class="x">{_iso(ru["action_text"])}</p>', note, also,
         f'<p class="x" style="color:var(--muted);font-size:14px">أغلق البيتكوين عند {_n(_usd(fs["close"]))} يوم {_n(fs["close_date"])} '
         f'حسب <span class="num">Coin Metrics</span>. السعر الآن {_n(_usd(price))}. شروط الاستسلام المتحققة: {_n(ru["signals"])} من 3.</p>',
         f'<div class="rr-kpis">{kpi}</div></section>',
@@ -3218,12 +3374,50 @@ def switches_card(ru: dict | None, fs: dict | None, stables: dict) -> str:
         f'<small>آخر ثلاثة أشهر: {months}. خط السعر: {_n(_usd(fs.get("thesis_price")))}.</small></div>',
         f'<div><div class="h"><b>تجميد 24 ساعة</b>{_yes(ru["freeze_on"], "مفعّل", "غير مفعّل", bad=True)}</div>'
         f'<small>آخر إغلاق مقابل الذي قبله: {_n(_pct(fs.get("day_change_pct")))}. يتفعّل عند −15% أو أكثر. للعملات الأخرى يُستخدم تغير 24 ساعة.</small></div>',
-        '<div><div class="h"><b>ب: إيقاف أصل واحد</b><span class="rr-yes off">تحقق يدوي</span></div>'
-        '<small>توقف شبكة أكثر من 24 ساعة، أو ثغرة في البروتوكول نفسه، أو حظر في أوروبا، أو لـ LINK إلغاء شراكة DTCC. راجعها أسبوعياً.</small></div>',
+        f'<div><div class="h"><b>ب: إيقاف أصل واحد</b>{_manual_chip(ru)}</div>'
+        '<small>تحقق يدوي أسبوعي: الشروط كاملة في بطاقة «الفحوص اليدوية» أدناه.</small></div>',
         f'<div><div class="h"><b>ج: نقطة مراجعة SOL</b><span class="rr-yes off">يونيو 2027</span></div>'
         f'<small>باقٍ {_n(ru["sol_review_days"])} يوماً: إيرادات تطبيقات سولانا تحت 91 مليون دولار مع خروج من صناديق SOL يعني تخفيض وزنها إلى 5%.</small></div>',
         "</div></div>",
     )
+
+
+def _manual_chip(ru: dict) -> str:
+    days = ru.get("manual_days")
+    if days is None:
+        return '<span class="rr-yes bad">لم يُسجَّل فحص</span>'
+    if ru.get("manual_due"):
+        return f'<span class="rr-yes bad">آخر فحص قبل {days} يوماً</span>'
+    return f'<span class="rr-yes on">فُحص {"اليوم" if days == 0 else f"قبل {days} يوماً"}</span>'
+
+
+def manual_card(ru: dict | None, has_portfolio: bool) -> str:
+    """The checks the app cannot measure (Part 6 B and C, Part 10): a weekly checklist with the last check date."""
+    if not ru:
+        return ""
+    items = (
+        ("إيقاف أصل واحد (أي شرط يكفي، وتذهب الحصيلة إلى BTC)", (
+            "توقف شبكة الأصل أكثر من 24 ساعة، أو أكثر من توقف واحد تجاوز 4 ساعات خلال 90 يوماً.",
+            "ثغرة في البروتوكول نفسه، لا في تطبيق مبني عليه، تؤدي لخسارة أموال المستخدمين.",
+            "حظر تنظيمي أو شطب من المنصات المرخصة الرئيسية في أوروبا.",
+            "لـ LINK: إعلان رسمي بإلغاء شراكة DTCC أو استبدال Chainlink بحل منافس.")),
+        (f"نقطة مراجعة SOL (30 يونيو 2027، باقٍ {ru['sol_review_days']} يوماً)", (
+            "إيرادات تطبيقات سولانا لآخر 30 يوماً تحت 91 مليون دولار، مع خروج صافٍ من صناديق SOL في الربعين الأول والثاني: يُخفّض وزن SOL المستهدف إلى 5% ويذهب الفرق إلى BTC.",
+            "التطبيق يعدّ الأيام فقط؛ الأرقام تُراجَع يدوياً في يونيو.")),
+        ("قبل أي عملية", (
+            "اكتب العملية وسببها في سجل القرارات قبل التنفيذ (البوابة 5).",
+            "أي تعديل لقاعدة يُكتب بسببه وبياناته وينتظر 30 يوماً، ولا يُعدّل في أسبوع شهد حركة سعر حادة.")),
+    )
+    body = "".join(
+        f'<div class="rr-check"><b>{escape(title)}</b><ul>{"".join(f"<li>{_iso(x)}</li>" for x in lines)}</ul></div>'
+        for title, lines in items)
+    last = ru.get("manual_check")
+    status = (f'آخر فحص مسجَّل: {_n(last)}.' if last else "لم تسجّل أي فحص بعد.") + \
+        (" اضغط الزر أدناه بعد كل فحص أسبوعي." if has_portfolio else " أدخل محفظتك أولاً ليُحفظ تاريخ الفحص.")
+    return _j('<div class="rr rr-card"><h3>الفحوص اليدوية الأسبوعية</h3>',
+              f'<div class="h" style="display:flex;justify-content:space-between;align-items:center;gap:8px">'
+              f'<p class="cap" style="margin:0">ما لا يستطيع التطبيق قياسه. {status}</p>{_manual_chip(ru)}</div>',
+              body, "</div>")
 
 
 def buy_card(dca: list[dict]) -> str:
@@ -3237,7 +3431,12 @@ def buy_card(dca: list[dict]) -> str:
 
 
 # ------------------------------------------------------------------ portfolio
-def portfolio_card(summary: dict, hold: list[dict], fs: dict | None, has_portfolio: bool) -> str:
+STOP_BASIS = {"close": "على الإغلاق اليومي", "live": "على السعر اللحظي: الإغلاق اليومي غير متاح الآن",
+              "manual": "على القيمة التي تُدخلها"}
+
+
+def portfolio_card(summary: dict, hold: list[dict], fs: dict | None, has_portfolio: bool, ru: dict | None = None) -> str:
+    ru = ru or {}
     nok = summary.get("usdnok")
     kpis = [
         ("قيمة المحفظة", _usd(summary["value_usd"])),
@@ -3252,6 +3451,9 @@ def portfolio_card(summary: dict, hold: list[dict], fs: dict | None, has_portfol
               ((_n("%.4f" % h["units"]) + " وحدة") if h["units"] else "لا وحدات بعد")
         wcls = "bad" if h["over_cap"] else ("warn" if h["gap_pts"] is not None and h["gap_pts"] <= -5 else "")
         target = "هدف " + _n("%g%%" % h["target"]) + (" · سقف " + _n("%g%%" % h["cap"]) if h["cap"] else "")
+        if h["over_cap"]:
+            target += " · " + ("يُطبَّق في مراجعة هذا الشهر" if ru.get("review_this_month")
+                               else "يُراجع في " + escape(ru.get("next_review_label") or "المراجعة الربعية"))
         if h["next_level"] is None:
             lvl, lcls = "اكتمل السلم", ""
         elif h["multiple"] is None:
@@ -3260,7 +3462,12 @@ def portfolio_card(summary: dict, hold: list[dict], fs: dict | None, has_portfol
             price = (" عند " + _n(_usd(h["next_price"]))) if h["next_price"] is not None else ""
             state = "بلغ المستوى" if h["level_reached"] else "يبعد " + _n("%+.1f%%" % h["next_dist_pct"])
             lvl, lcls = f'{_n(str(h["next_level"]) + "x")}{price}<small>{state}</small>', "warn" if h["level_reached"] else ""
-        stop = _n(_usd(h["stop_price"])) if h["stop_on"] else "غير مفعّل"
+        if h["stop_on"] and h["stop_price"] is not None:
+            peak = ("من قمة " + _n(_usd(h["stop_peak"])) + " · ") if h.get("stop_peak") else ""
+            since = (" · منذ " + _n(h["stop_from"])) if h.get("stop_from") else ""
+            stop = _n(_usd(h["stop_price"])) + f'<small>{peak}{STOP_BASIS.get(h.get("stop_basis"), "")}{since}</small>'
+        else:
+            stop = "غير مفعّل"
         weight = "—" if h["weight"] is None else "%.1f%%" % h["weight"]
         rows.append(
             f'<tr><td><b>{escape(h["asset"])}</b><small>{sub}</small></td>'
@@ -5860,9 +6067,7 @@ def portfolio_form(current: dict | None) -> None:
                 new[f"g{i}"] = bool(g)
             for k, (units, cost, lvl) in assets.items():
                 new.update({f"{k}_units": units, f"{k}_cost": cost, f"{k}_done": lvl})
-                if p.get(f"{k}_peak") is not None:
-                    new[f"{k}_peak"] = p[f"{k}_peak"]
-            save_portfolio(new)
+            save_portfolio(v51.stamp_portfolio(p, new, datetime.now(UTC).date().isoformat()))
             st.rerun()
         if current:
             if st.button("امسح محفظتي من هذا الهاتف", key="clear_portfolio"):
@@ -5911,7 +6116,9 @@ def dashboard() -> None:
     stables = feed.stablecoins(data)
     prices = feed.prices(data)
     btc = {"price": ctx.get("price"), "ma200": ctx.get("ma200d"), "ma200w": ctx.get("ma200w")}
-    res = v51.evaluate(rows, feed.cpi_months(data), stables, portfolio, prices, btc, now)
+    alts_daily = data.get("alts")
+    res = v51.evaluate(rows, feed.cpi_months(data), stables, portfolio, prices, btc, now,
+                       alts_daily.payload if alts_daily and alts_daily.ok and isinstance(alts_daily.payload, dict) else None)
     derivs_f = data.get("derivs")
     derivs = derivs_f.payload if derivs_f and derivs_f.ok else None
     cyc = cycles.build(data, ctx, res["feed"], stables, feed.cpi_months(data), prices)
@@ -5938,8 +6145,12 @@ def dashboard() -> None:
         with right:
             html(ui_v51.buy_card(res["dca"]))
         html(ui_v51.switches_card(res["rules"], res["feed"], stables))
+        html(ui_v51.manual_card(res["rules"], bool(portfolio)))
+        if portfolio and st.button("✓ راجعت الفحوص اليدوية اليوم", key="manual_checked", use_container_width=True):
+            save_portfolio({**portfolio, "manual_check": now.date().isoformat()})
+            st.rerun()
     with tabs[1]:
-        html(ui_v51.portfolio_card(res["summary"], res["holdings"], res["feed"], bool(portfolio)))
+        html(ui_v51.portfolio_card(res["summary"], res["holdings"], res["feed"], bool(portfolio), res["rules"]))
         portfolio_form(portfolio)
         html(ui_lab.risk_card(rk, w_source, left_out))
         sizing_tool(port_value, ctx.get("price"))
