@@ -4331,6 +4331,24 @@ header[data-testid="stHeader"],[data-testid="stToolbar"],[data-testid="stDecorat
 .rr-strip p{flex-basis:100%;margin:4px 0 0;color:var(--ink);font-size:14px;line-height:1.7}
 .rc-good{--tone:var(--go)}.rc-mid{--tone:var(--steady)}.rc-warn{--tone:var(--warn)}.rc-bad{--tone:var(--stop)}
 @media (max-width:640px){.rc-clock{grid-template-columns:52px minmax(0,1fr) minmax(0,1fr);gap:6px}.rc-q{padding:10px;min-height:78px}.rc-q b{font-size:14px}.rc-head b{font-size:19px}}
+/* navigation: every tab visible at once, no sideways scrolling; the open tab is the lit one */
+.stTabs [data-baseweb="tab-list"]{display:flex;flex-wrap:wrap;gap:6px;overflow:visible !important;padding:6px 0 14px;margin-bottom:8px;border-bottom:1px solid var(--line);background:transparent}
+.stTabs [data-baseweb="tab-highlight"],.stTabs [data-baseweb="tab-border"],.stTabs [data-baseweb="tab-list"]~button{display:none !important}
+.stTabs button[data-baseweb="tab"]{flex:1 1 auto;height:auto;min-height:44px;margin:0 !important;padding:8px 11px;border-radius:12px;background:var(--panel);border:1px solid var(--line);color:var(--muted);transition:background .15s,border-color .15s,color .15s}
+.stTabs button[data-baseweb="tab"] [data-testid="stMarkdownContainer"]{width:100%}
+.stTabs button[data-baseweb="tab"] p{display:flex;align-items:center;justify-content:center;gap:6px;margin:0;font-size:14.5px;font-weight:600;color:inherit;white-space:nowrap;line-height:1.25}
+.stTabs button[data-baseweb="tab"] [data-testid="stIconMaterial"]{font-size:19px;color:inherit;opacity:.85}
+.stTabs button[data-baseweb="tab"]:hover{border-color:color-mix(in srgb,var(--steady) 60%,var(--line));color:var(--ink)}
+.stTabs button[data-baseweb="tab"][aria-selected="true"]{background:linear-gradient(160deg,color-mix(in srgb,var(--steady) 28%,var(--panel2)),color-mix(in srgb,var(--steady) 10%,var(--panel2)));border-color:var(--steady);color:var(--ink);box-shadow:0 6px 18px -8px color-mix(in srgb,var(--steady) 75%,transparent)}
+.stTabs button[data-baseweb="tab"][aria-selected="true"] [data-testid="stIconMaterial"]{color:var(--steady);opacity:1}
+.stTabs button[data-baseweb="tab"]:focus-visible{outline:2px solid var(--steady);outline-offset:2px}
+@media (min-width:900px){.stTabs [data-baseweb="tab-list"]{position:sticky;top:0;z-index:20;background:color-mix(in srgb,var(--bg) 90%,transparent);backdrop-filter:blur(10px)}}
+@media (max-width:640px){
+.stTabs [data-baseweb="tab-list"]{display:grid !important;grid-template-columns:repeat(5,minmax(0,1fr));gap:6px;padding:4px 0 12px}
+.stTabs button[data-baseweb="tab"]{min-height:66px;padding:8px 2px;border-radius:12px}
+.stTabs button[data-baseweb="tab"] p{flex-direction:column;gap:4px;font-size:11px;font-weight:600;white-space:normal;text-align:center;line-height:1.3}
+.stTabs button[data-baseweb="tab"] [data-testid="stIconMaterial"]{font-size:22px}
+}
 </style>"""
 
 
@@ -6095,6 +6113,21 @@ def price_bar() -> None:
     html(ui_v51.ticker(coins.payload or {}, coins if coins.ok else None))
 
 
+TABS = (("today", "اليوم"), ("account_balance_wallet", "محفظتي"), ("cycle", "الدورات"), ("account_balance", "السندات"),
+        ("science", "مختبر الاستراتيجيات"), ("history", "اختبار تاريخي"), ("map", "خريطة الأسعار"),
+        ("insights", "مؤشرات المحترفين"), ("show_chart", "الرسوم"), ("database", "المصادر"))
+
+
+def tab_labels() -> list[str]:
+    """Tab names with a Material icon each; plain names on a Streamlit too old to draw icons in labels."""
+    try:
+        major, minor = (int(x) for x in str(getattr(st, "__version__", "0.0")).split(".")[:2])
+        icons = (major, minor) >= (1, 36)
+    except ValueError:
+        icons = False
+    return [f":material/{icon}: {name}" if icons else name for icon, name in TABS]
+
+
 @st.fragment(run_every=config.REFRESH_SECONDS)
 def dashboard() -> None:
     head, action = st.columns([5, 1], vertical_alignment="bottom")
@@ -6134,8 +6167,7 @@ def dashboard() -> None:
     with head:
         html(ui.header(data, now))
 
-    tabs = st.tabs(["اليوم", "محفظتي", "الدورات", "السندات", "مختبر الاستراتيجيات", "اختبار تاريخي", "خريطة الأسعار",
-                    "مؤشرات المحترفين", "الرسوم", "المصادر"])
+    tabs = st.tabs(tab_labels())
     with tabs[0]:
         html(ui_v51.rule_card(res["rules"], res["feed"], ctx.get("price")))
         html(ui_cycles.strip(cyc["compass"]))
