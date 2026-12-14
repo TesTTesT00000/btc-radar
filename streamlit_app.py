@@ -13,7 +13,7 @@ import sys
 import types
 
 _APP_DIR = os.path.dirname(os.path.abspath(__file__))
-_ORDER = ['config', 'http', 'cache', 'sources', 'engine', 'metrics', 'collect', 'ui', 'v51', 'feed', 'ui_v51']
+_ORDER = ['config', 'http', 'cache', 'sources', 'engine', 'metrics', 'collect', 'ui', 'v51', 'feed', 'ui_v51', 'store']
 _SOURCES: dict[str, str] = {}
 
 # ======================================================================
@@ -38,9 +38,13 @@ APP_TITLE = "رادار دورة البيتكوين PRO"
 APP_SUBTITLE = "Bitcoin Cycle Radar"
 
 # How often the open dashboard re-runs itself (seconds).
-REFRESH_SECONDS = int(os.environ.get("RADAR_REFRESH_SECONDS", "300"))
+REFRESH_SECONDS = int(os.environ.get("RADAR_REFRESH_SECONDS", "120"))
 
-HTTP_TIMEOUT = 12  # seconds per request
+HTTP_TIMEOUT = 8  # seconds per request
+# On a first visit with an empty cache, the page waits at most this long before drawing.
+FIRST_LOAD_WAIT = float(os.environ.get("RADAR_FIRST_LOAD_WAIT", "9"))
+# Prices in the top bar refresh this often (seconds).
+TICKER_SECONDS = int(os.environ.get("RADAR_TICKER_SECONDS", "30"))
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0 Safari/537.36 BitcoinCycleRadar/1.0"
@@ -71,7 +75,7 @@ TTL = {
     "fng_hist": 3600,
     "hy": 6 * 3600,
     "usdnok": 6 * 3600,
-    "coins": 120,
+    "coins": 25,
     "derivs": 900,
 }
 
@@ -163,10 +167,10 @@ from .config import HTTP_TIMEOUT, USER_AGENT
 def _session() -> requests.Session:
     session = requests.Session()
     retry = Retry(
-        total=2,
-        connect=2,
-        read=2,
-        backoff_factor=0.6,
+        total=1,
+        connect=1,
+        read=1,
+        backoff_factor=0.4,
         status_forcelist=(500, 502, 503, 504),
         allowed_methods=frozenset({"GET"}),
         raise_on_status=False,
@@ -726,7 +730,8 @@ PORTFOLIO_COINS = ("bitcoin", "ethereum", "chainlink", "solana", "tether", "usd-
 def coingecko_markets(ids=PORTFOLIO_COINS) -> dict:
     data = get_json(
         "https://api.coingecko.com/api/v3/coins/markets",
-        params={"vs_currency": "usd", "ids": ",".join(ids), "price_change_percentage": "24h"},
+        params={"vs_currency": "usd", "ids": ",".join(ids), "price_change_percentage": "24h,7d",
+                "sparkline": "true"},
         headers=_coingecko_headers(),
     )
     return parse_coingecko_markets(data)
@@ -734,13 +739,47 @@ def coingecko_markets(ids=PORTFOLIO_COINS) -> dict:
 
 def parse_coingecko_markets(data: list) -> dict:
     out = {}
+    now = datetime.now(UTC).isoformat()
     for row in data or []:
         price = _float(row.get("current_price"))
         if row.get("id") and price:
+            spark = ((row.get("sparkline_in_7d") or {}).get("price") or [])[::3]
             out[row["id"]] = {"price": price, "change_24h": _float(row.get("price_change_percentage_24h")),
-                              "mcap": _float(row.get("market_cap"))}
+                              "change_7d": _float(row.get("price_change_percentage_7d_in_currency")),
+                              "high_24h": _float(row.get("high_24h")), "low_24h": _float(row.get("low_24h")),
+                              "mcap": _float(row.get("market_cap")),
+                              "spark": [round(v, 6) for v in spark if v is not None], "as_of": now,
+                              "change_basis": "24h"}
     if not out:
         raise ValueError("no coin prices")
+    return out
+
+
+KRAKEN_PAIRS = {"XBTUSD": "bitcoin", "ETHUSD": "ethereum", "SOLUSD": "solana", "LINKUSD": "chainlink",
+                "USDTUSD": "tether", "USDCUSD": "usd-coin"}
+
+
+def kraken_markets() -> dict:
+    """Fallback prices from Kraken. Change is measured from today's 00:00 UTC open."""
+    data = get_json("https://api.kraken.com/0/public/Ticker", params={"pair": ",".join(KRAKEN_PAIRS)})
+    return parse_kraken_markets(data)
+
+
+def parse_kraken_markets(data: dict) -> dict:
+    if data.get("error"):
+        raise ValueError("; ".join(data["error"]))
+    alias = {"XXBTZUSD": "XBTUSD", "XETHZUSD": "ETHUSD", "USDTZUSD": "USDTUSD"}
+    out = {}
+    now = datetime.now(UTC).isoformat()
+    for key, row in (data.get("result") or {}).items():
+        coin = KRAKEN_PAIRS.get(alias.get(key, key))
+        last, open_ = _float(row["c"][0]), _float(row.get("o"))
+        if coin and last:
+            out[coin] = {"price": last, "change_24h": (last / open_ - 1) * 100 if open_ else None,
+                         "high_24h": _float(row["h"][1]), "low_24h": _float(row["l"][1]),
+                         "spark": [], "as_of": now, "change_basis": "utc_day"}
+    if not out:
+        raise ValueError("no Kraken prices")
     return out
 
 
@@ -1289,11 +1328,14 @@ def build_metrics(data: dict[str, Fetched], now: datetime | None = None) -> tupl
 _SOURCES['collect'] = r'''"""Fetch every source in parallel, each through its chain of fallbacks."""
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
+import threading
+from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import wait as futures_wait
+from datetime import datetime
 
 from . import sources
-from .cache import DiskCache, Fetched, fetch_resilient
-from .config import TTL
+from .cache import CACHED, LIVE, UNAVAILABLE, UTC, DiskCache, Fetched, _parse_time, fetch_resilient
+from .config import FIRST_LOAD_WAIT, TTL
 
 # key -> ordered providers (name shown in the data table, callable)
 PROVIDERS = {
@@ -1331,7 +1373,7 @@ PROVIDERS = {
     "fng_hist": [("Alternative.me", sources.alternative_fng_history)],
     "hy": [("FRED (BAMLH0A0HYM2)", lambda: sources.fred_series("BAMLH0A0HYM2", years=1))],
     "usdnok": [("ECB via Frankfurter", sources.frankfurter_usdnok)],
-    "coins": [("CoinGecko", sources.coingecko_markets)],
+    "coins": [("CoinGecko", sources.coingecko_markets), ("Kraken", sources.kraken_markets)],
     "derivs": [("OKX", sources.okx_derivatives)],
     "chain": [
         ("mempool.space", sources.chain_state),
@@ -1340,13 +1382,60 @@ PROVIDERS = {
 }
 
 
-def collect_all(cache: DiskCache, force: bool = False, workers: int = 8) -> dict[str, Fetched]:
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = {
-            key: pool.submit(fetch_resilient, cache, key, providers, TTL[key], force)
-            for key, providers in PROVIDERS.items()
-        }
-        return {key: future.result() for key, future in futures.items()}
+_POOL = ThreadPoolExecutor(max_workers=10, thread_name_prefix="radar-fetch")
+_INFLIGHT: dict[str, Future] = {}
+_LOCK = threading.Lock()
+
+
+def _refresh(cache: DiskCache, key: str, force: bool) -> Future:
+    """Start a fetch for `key` unless one is already running; return its future."""
+    with _LOCK:
+        future = _INFLIGHT.get(key)
+        if future is None or future.done():
+            future = _POOL.submit(fetch_resilient, cache, key, PROVIDERS[key], TTL[key], force)
+            _INFLIGHT[key] = future
+        return future
+
+
+def collect_all(cache: DiskCache, force: bool = False, wait: float = FIRST_LOAD_WAIT,
+                keys=None, now: datetime | None = None) -> dict[str, Fetched]:
+    """Stale-while-revalidate: never make the reader wait for a source that has a stored value.
+
+    - Stored and younger than its TTL: used as is.
+    - Stored but older: the stored value is shown now and a refresh starts in the background;
+      the next run of the page shows the new value. It counts as live up to 2x its TTL.
+    - Nothing stored yet (first visit), or the refresh button: the page waits up to `wait`
+      seconds; whatever is still loading then is shown as unavailable or cached.
+    """
+    now = now or datetime.now(UTC)
+    out: dict[str, Fetched] = {}
+    pending: dict[str, Future] = {}
+    for key in keys or PROVIDERS:
+        entry = cache.get(key)
+        stored_at = _parse_time(entry.get("fetched_at")) if entry else None
+        age = (now - stored_at).total_seconds() if stored_at else None
+        if entry and not force and age is not None and age < TTL[key]:
+            out[key] = Fetched(key, entry["payload"], entry["source"], stored_at, LIVE)
+            continue
+        future = _refresh(cache, key, force)
+        if entry and not force:
+            status = LIVE if age is not None and age < 2 * TTL[key] else CACHED
+            out[key] = Fetched(key, entry["payload"], entry["source"], stored_at, status)
+        else:
+            pending[key] = future
+    if pending:
+        futures_wait(list(pending.values()), timeout=wait)
+    for key, future in pending.items():
+        if future.done():
+            out[key] = future.result()
+            continue
+        entry = cache.get(key)
+        if entry:
+            out[key] = Fetched(key, entry["payload"], entry["source"], _parse_time(entry.get("fetched_at")),
+                               CACHED, "still loading")
+        else:
+            out[key] = Fetched(key, None, "—", None, UNAVAILABLE, "still loading")
+    return out
 '''
 
 # ======================================================================
@@ -1482,17 +1571,28 @@ def _right_pct(v: float) -> float:
 
 
 # ------------------------------------------------------------------ header
+def _minutes_ar(seconds: int) -> str:
+    m = max(1, round(seconds / 60))
+    return {1: "دقيقة", 2: "دقيقتين"}.get(m, f"{m} دقائق" if m <= 10 else f"{m} دقيقة")
+
+
+def title() -> str:
+    return _join(
+        '<div class="rr rr-head"><div>',
+        '<h1 class="rr-h1">رادار دورة البيتكوين <span style="color:var(--accent,#F7931A)">PRO</span></h1>',
+        '<div class="rr-sub">Bitcoin Cycle Radar PRO · دستورك V5.1</div></div></div>',
+    )
+
+
 def header(data: dict, now: datetime) -> str:
+    """Health line: how many sources are live, and when the data was last checked."""
     counts = {"live": 0, "cached": 0, "unavailable": 0}
     for fetched in data.values():
         counts[fetched.status] = counts.get(fetched.status, 0) + 1
     return _join(
-        '<div class="rr rr-head"><div>',
-        '<h1 class="rr-h1">رادار دورة البيتكوين PRO</h1>',
-        f'<div class="rr-sub">Bitcoin Cycle Radar PRO · دستورك V5.1 · تحديث تلقائي كل {REFRESH_SECONDS // 60} دقائق</div></div>',
-        '<div class="rr-health">',
+        '<div class="rr rr-health" style="text-align:right">',
         f'المصادر: <b>{counts["live"]}</b> مباشر · <b>{counts["cached"]}</b> مخزّن · <b>{counts["unavailable"]}</b> غير متاح<br>',
-        f'آخر تشغيل <span class="num">{now.strftime("%Y-%m-%d %H:%M")} UTC</span></div></div>',
+        f'البيانات تتحدث تلقائياً كل {_minutes_ar(REFRESH_SECONDS)} · آخر فحص <span class="num">{now.strftime("%H:%M")} UTC</span></div>',
     )
 
 
@@ -2355,9 +2455,67 @@ Same rules as v51.py; every block returns one HTML string without blank lines.
 """
 from __future__ import annotations
 
+import re
 from html import escape
 
 CSS = """<style>
+:root{--bg:#05080C;--panel:#0C121A;--panel2:#111A24;--line:#1C2836;--ink:#EEF3F8;--muted:#93A3B5;
+--accent:#F7931A;--accent2:#FFC15E;--go:#22D3A0;--steady:#5AA9FF;--warn:#FFB020;--stop:#FF5D6C}
+.stApp{background:radial-gradient(1200px 600px at 100% -10%,rgba(247,147,26,.07),transparent 60%),var(--bg)}
+[data-testid="stAppViewContainer"] .block-container{padding-top:.8rem;max-width:1180px}
+/* tabs: a segmented bar that scrolls sideways on a phone */
+[data-testid="stTabs"] [data-baseweb="tab-list"]{gap:4px;padding:5px;background:var(--panel);border:1px solid var(--line);border-radius:16px;overflow-x:auto;scrollbar-width:none;position:sticky;top:0;z-index:5}
+[data-testid="stTabs"] [data-baseweb="tab-list"]::-webkit-scrollbar{display:none}
+[data-testid="stTabs"] [data-baseweb="tab"]{height:42px;padding:0 16px;border-radius:12px;background:transparent;color:var(--muted);white-space:nowrap;transition:background .15s,color .15s}
+[data-testid="stTabs"] [data-baseweb="tab"] p{font-family:'IBM Plex Sans Arabic',sans-serif;font-weight:600;font-size:14.5px}
+[data-testid="stTabs"] [data-baseweb="tab"]:hover{color:var(--ink);background:var(--panel2)}
+[data-testid="stTabs"] [data-baseweb="tab"][aria-selected="true"]{background:linear-gradient(135deg,var(--accent),var(--accent2));color:#1B1104;box-shadow:0 4px 18px rgba(247,147,26,.28)}
+[data-testid="stTabs"] [data-baseweb="tab"][aria-selected="true"] p{color:#1B1104}
+[data-testid="stTabs"] [data-baseweb="tab-highlight"],[data-testid="stTabs"] [data-baseweb="tab-border"]{display:none}
+/* buttons */
+.stButton button,[data-testid="stFormSubmitButton"] button{background:linear-gradient(135deg,var(--accent),var(--accent2));color:#1B1104;border:0;border-radius:12px;min-height:46px;font-weight:700;padding:0 20px;box-shadow:0 6px 22px rgba(247,147,26,.22);transition:transform .1s,box-shadow .15s}
+.stButton button p,[data-testid="stFormSubmitButton"] button p{color:#1B1104;font-weight:700}
+.stButton button:hover,[data-testid="stFormSubmitButton"] button:hover{color:#1B1104;box-shadow:0 8px 28px rgba(247,147,26,.38)}
+.stButton button:active,[data-testid="stFormSubmitButton"] button:active{transform:scale(.98)}
+.st-key-refresh button{background:var(--panel2);color:var(--ink);border:1px solid var(--line);box-shadow:none}
+.st-key-refresh button p{color:var(--ink)}
+.st-key-clear_portfolio button{background:transparent;color:var(--stop);border:1px solid color-mix(in srgb,var(--stop) 55%,transparent);box-shadow:none}
+.st-key-clear_portfolio button p{color:var(--stop)}
+/* expanders, inputs, checkboxes */
+[data-testid="stExpander"] details{background:var(--panel);border:1px solid var(--line);border-radius:16px}
+[data-testid="stExpander"] summary{padding:14px 16px}
+[data-testid="stExpander"] summary p{font-weight:700;color:var(--ink)}
+[data-baseweb="input"],[data-baseweb="base-input"],[data-baseweb="select"]>div{background:var(--panel2)!important;border-color:var(--line)!important;border-radius:10px!important}
+[data-testid="stCheckbox"] label p{color:var(--ink)}
+[data-testid="stCheckbox"] [role="checkbox"][aria-checked="true"]>div,[data-testid="stCheckbox"] input:checked+div{background:var(--accent)!important;border-color:var(--accent)!important}
+[data-testid="stPlotlyChart"]{background:var(--panel);border:1px solid var(--line);border-radius:18px;padding:6px 4px;margin-bottom:14px;touch-action:pan-y}
+/* price bar */
+.rr-tick{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin:6px 0 12px}
+.rr-coin{position:relative;overflow:hidden;background:linear-gradient(160deg,var(--panel2),var(--panel));border:1px solid var(--line);border-radius:16px;padding:12px 14px 8px}
+.rr-coin .top{display:flex;justify-content:space-between;align-items:center;gap:6px}
+.rr-coin .sym{display:inline-flex;align-items:center;gap:7px;font-weight:700;font-size:14px;direction:ltr}
+.rr-coin .sym i{display:inline-grid;place-items:center;width:24px;height:24px;border-radius:50%;font-style:normal;font-size:12px;color:#0B0F14;background:var(--c)}
+.rr-coin .px{font-size:clamp(19px,2.6vw,26px);font-weight:700;margin-top:6px;direction:ltr;text-align:left;font-variant-numeric:tabular-nums;letter-spacing:-.3px}
+.rr-coin .chg{font-size:12.5px;font-weight:700;border-radius:999px;padding:2px 8px;direction:ltr;white-space:nowrap}
+.rr-coin .chg.up{color:var(--go);background:color-mix(in srgb,var(--go) 16%,transparent)}
+.rr-coin .chg.dn{color:var(--stop);background:color-mix(in srgb,var(--stop) 16%,transparent)}
+.rr-coin svg{display:block;width:100%;height:34px;margin-top:4px}
+.rr-coin .rng{display:flex;justify-content:space-between;font-size:10.5px;color:var(--muted);direction:ltr;margin-top:2px}
+.rr-tick-note{color:var(--muted);font-size:11.5px;margin:-4px 2px 10px;display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.rr-live{display:inline-flex;align-items:center;gap:6px}
+.rr-live::before{content:"";width:7px;height:7px;border-radius:50%;background:var(--go);box-shadow:0 0 0 0 rgba(34,211,160,.6);animation:rrpulse 2s infinite}
+@keyframes rrpulse{0%{box-shadow:0 0 0 0 rgba(34,211,160,.55)}70%{box-shadow:0 0 0 8px rgba(34,211,160,0)}100%{box-shadow:0 0 0 0 rgba(34,211,160,0)}}
+/* condition tiles */
+.rr-tiles{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin-top:12px}
+.rr-tile{background:var(--panel2);border:1px solid var(--line);border-radius:14px;padding:12px;display:grid;gap:6px;align-content:start}
+.rr-tile.met{border-color:color-mix(in srgb,var(--go) 60%,var(--line));background:linear-gradient(160deg,color-mix(in srgb,var(--go) 12%,var(--panel2)),var(--panel2))}
+.rr-tile .k{display:flex;justify-content:space-between;align-items:center;gap:6px}
+.rr-tile .k b{font-size:15px}
+.rr-tile .ic{display:inline-grid;place-items:center;width:26px;height:26px;border-radius:50%;font-weight:800;font-size:14px;background:#1B2631;color:var(--muted)}
+.rr-tile.met .ic{background:var(--go);color:#04140E}
+.rr-tile small{color:var(--muted);font-size:12.5px;line-height:1.55}
+.rr-tile .v{font-size:22px;font-weight:700;direction:ltr;text-align:right;white-space:nowrap}
+@media (max-width:760px){.rr-tick{grid-template-columns:repeat(2,minmax(0,1fr))}.rr-tiles{grid-template-columns:minmax(0,1fr)}}
 .rr-tone-good{--tone:var(--go)}.rr-tone-mid{--tone:var(--steady)}.rr-tone-warn{--tone:var(--warn)}.rr-tone-bad{--tone:var(--stop)}
 .rr-rule{position:relative;border-radius:20px;padding:24px 26px;margin:10px 0 16px;background:radial-gradient(120% 140% at 100% 0%,color-mix(in srgb,var(--tone) 16%,transparent) 0%,var(--panel) 55%);border:1px solid color-mix(in srgb,var(--tone) 55%,var(--line))}
 .rr-rule .t{font-size:clamp(26px,4.2vw,44px);font-weight:700;line-height:1.15;color:var(--tone);margin-top:4px}
@@ -2416,6 +2574,14 @@ def _yes(value, yes="متحقق", no="غير متحقق", bad=False) -> str:
     return f'<span class="rr-yes {cls}">{yes if value else no}</span>'
 
 
+_NUM_RE = re.compile(r"(\$[\d,]+(?:\.\d+)?|[+\-−]?\d+(?:\.\d+)?%)")
+
+
+def _iso(text: str) -> str:
+    """Escape text and keep money and percentages in reading order inside Arabic sentences."""
+    return _NUM_RE.sub(lambda m: f'<span class="num">{m.group(1)}</span>', escape(text))
+
+
 def _j(*parts) -> str:
     return "".join(p for p in parts if p)
 
@@ -2437,25 +2603,85 @@ def rule_card(ru: dict | None, fs: dict | None, price) -> str:
         f'<section class="rr rr-rule rr-tone-{ru["tone"]}">',
         '<div class="rr-eyebrow">أعلى قاعدة مفعّلة الآن حسب تسلسل الأولويات (الجزء السابع)</div>',
         f'<div class="t">{escape(ru["action_title"])}</div>',
-        f'<p class="x">{escape(ru["action_text"])}</p>',
+        f'<p class="x">{_iso(ru["action_text"])}</p>',
         f'<p class="x" style="color:var(--muted);font-size:14px">أغلق البيتكوين عند {_n(_usd(fs["close"]))} يوم {_n(fs["close_date"])} '
-        f'(Coin Metrics). السعر الآن {_n(_usd(price))}. شروط الاستسلام المتحققة: {_n(ru["signals"])} من 3.</p>',
+        f'حسب <span class="num">Coin Metrics</span>. السعر الآن {_n(_usd(price))}. شروط الاستسلام المتحققة: {_n(ru["signals"])} من 3.</p>',
         f'<div class="rr-kpis">{kpi}</div></section>',
     )
 
 
-def conditions_card(ru: dict | None) -> str:
+def conditions_card(ru: dict | None, fs: dict | None = None) -> str:
     if not ru:
         return ""
-    rows = [
-        ("أ - الخوف: المؤشر تحت 15 لسبعة أيام متتالية", ru["a_met"], ru["a_text"]),
-        ("ب - التكلفة: MVRV ≤ 0.80", ru["b_met"], ru["b_text"]),
-        ("ج - الهبوط: 25% تحت أعلى إغلاق خلال 90 يوماً", ru["c_met"], ru["c_text"]),
+    fs = fs or {}
+    mv = fs.get("mvrv")
+    drop = fs.get("drop_pct")
+    tiles = [
+        ("أ · الخوف", ru["a_met"], "—" if fs.get("fng") is None else "%g" % fs["fng"],
+         "تحت 15 لسبعة أيام متتالية", ru["a_text"]),
+        ("ب · التكلفة", ru["b_met"], "—" if mv is None else "%.2f" % mv, "MVRV ≤ 0.80", ru["b_text"]),
+        ("ج · الهبوط", ru["c_met"], "—" if drop is None else "%+.1f%%" % drop,
+         "25% تحت قمة 90 يوماً", ru["c_text"]),
     ]
-    body = "".join(f"<div><b>{escape(t)}</b>{_yes(v)}<small>{escape(x)}</small></div>" for t, v, x in rows)
+    body = "".join(
+        f'<div class="rr-tile{" met" if met else ""}"><div class="k"><b>{escape(name)}</b>'
+        f'<span class="ic">{"✓" if met else "✗"}</span></div><span class="v">{escape(val)}</span>'
+        f'<small>{_iso(rule)}<br>{_iso(text)}</small></div>'
+        for name, met, val, rule, text in tiles)
     return _j('<div class="rr rr-card"><h3>إشارة الاستسلام</h3>',
-              '<p class="cap">تتحقق باجتماع شرطين من ثلاثة على الإغلاق اليومي.</p>',
-              f'<div class="rr-cond">{body}</div></div>')
+              f'<p class="cap">تتحقق باجتماع شرطين من ثلاثة على الإغلاق اليومي. المتحقق الآن: {_n(ru["signals"])} من 3.</p>',
+              f'<div class="rr-tiles">{body}</div></div>')
+
+
+COINS = (("bitcoin", "BTC", "₿", "#F7931A"), ("ethereum", "ETH", "Ξ", "#8EA2FF"),
+         ("solana", "SOL", "◎", "#14F1B5"), ("chainlink", "LINK", "⬡", "#4D8BFF"))
+
+
+def _spark(points: list, up: bool) -> str:
+    pts = [float(p) for p in points or [] if p is not None]
+    if len(pts) < 2:
+        return ""
+    lo, hi = min(pts), max(pts)
+    span = hi - lo or 1.0
+    w, h = 120.0, 34.0
+    path = " ".join(f"{i * w / (len(pts) - 1):.1f},{h - 2 - (p - lo) / span * (h - 4):.1f}" for i, p in enumerate(pts))
+    color = "var(--go)" if up else "var(--stop)"
+    return (f'<svg viewBox="0 0 120 34" preserveAspectRatio="none" aria-hidden="true">'
+            f'<polyline points="{path}" fill="none" stroke="{color}" stroke-width="1.6" stroke-linejoin="round" '
+            f'vector-effect="non-scaling-stroke"/></svg>')
+
+
+def _price(x) -> str:
+    if x is None:
+        return "—"
+    return f"${x:,.0f}" if x >= 1000 else (f"${x:,.2f}" if x >= 1 else f"${x:,.4f}")
+
+
+def ticker(prices: dict, fetched=None) -> str:
+    """Live price bar: BTC, ETH, SOL, LINK with 24h change, 7-day line and today's range."""
+    cards = []
+    basis = "24h"
+    for cid, sym, glyph, color in COINS:
+        c = prices.get(cid) or {}
+        basis = c.get("change_basis", basis)
+        chg = c.get("change_24h")
+        up = chg is None or chg >= 0
+        chip = "" if chg is None else f'<span class="chg {"up" if up else "dn"}">{chg:+.2f}%</span>'
+        trend_up = (c.get("change_7d") or chg or 0) >= 0
+        rng = ""
+        if c.get("low_24h") and c.get("high_24h"):
+            rng = f'<div class="rng"><span>L {_price(c["low_24h"])}</span><span>H {_price(c["high_24h"])}</span></div>'
+        cards.append(
+            f'<div class="rr-coin" style="--c:{color}"><div class="top"><span class="sym"><i>{glyph}</i>{sym}</span>{chip}</div>'
+            f'<div class="px">{_price(c.get("price"))}</div>{_spark(c.get("spark"), trend_up)}{rng}</div>')
+    when, source = "", ""
+    if fetched is not None and getattr(fetched, "fetched_at", None):
+        when = fetched.fetched_at.strftime("%H:%M:%S UTC")
+        source = fetched.source
+    basis_ar = "التغير خلال 24 ساعة، والخط لآخر 7 أيام" if basis == "24h" else "التغير منذ منتصف الليل UTC"
+    note = (f'<div class="rr-tick-note"><span class="rr-live">أسعار مباشرة · تتحدث كل 30 ثانية</span>'
+            f'<span>{escape(basis_ar)} · {escape(source)} {_n(when)}</span></div>')
+    return '<div class="rr"><div class="rr-tick">' + "".join(cards) + "</div>" + note + "</div>"
 
 
 def switches_card(ru: dict | None, fs: dict | None, stables: dict) -> str:
@@ -2595,12 +2821,103 @@ def feed_sources(fs: dict | None, data: dict) -> str:
               f'<tbody>{"".join(rows)}</tbody></table></div></div>')
 '''
 
+# ======================================================================
+# radar/store.py
+# ======================================================================
+_SOURCES['store'] = r'''"""Keep the portfolio across refreshes without a server database.
+
+The portfolio is packed into a short token that lives in two places on the reader's own phone:
+  1. the page address (?p=...), so a refresh keeps it;
+  2. the browser's local storage, so opening the app again from a shortcut brings it back.
+Nothing is stored on the server, so other visitors of the app never see it.
+"""
+from __future__ import annotations
+
+import base64
+import json
+import zlib
+
+from . import v51
+
+PARAM = "p"
+STORAGE_KEY = "btc_radar_portfolio_v1"
+_KEEP_ZERO = {"monthly", "tranche", "tranches_total"}
+
+
+def encode(portfolio: dict) -> str:
+    compact = {}
+    for key in v51.PORTFOLIO_FIELDS:
+        value = portfolio.get(key)
+        if value is None or value == "" or value is False or (value == 0 and key not in _KEEP_ZERO):
+            continue
+        if isinstance(value, float) and value.is_integer():
+            value = int(value)
+        compact[key] = value
+    raw = json.dumps(compact, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return base64.urlsafe_b64encode(zlib.compress(raw, 9)).decode("ascii").rstrip("=")
+
+
+def decode(token: str | None) -> dict | None:
+    if not token or len(token) > 4000:
+        return None
+    try:
+        raw = zlib.decompress(base64.urlsafe_b64decode(token + "=" * (-len(token) % 4)))
+        data = json.loads(raw.decode("utf-8"))
+    except Exception:  # noqa: BLE001 - a damaged link just means no saved portfolio
+        return None
+    if not isinstance(data, dict):
+        return None
+    return {k: data[k] for k in v51.PORTFOLIO_FIELDS if k in data}
+
+
+def bridge_html(mode: str, token: str = "") -> str:
+    """A hidden script: save the token on this phone, clear it, or bring it back into the address.
+
+    `restore` adds ?p=<saved token> to the page address and reloads once when the address has
+    none; a 15-second guard prevents any reload loop.
+    """
+    if mode not in ("save", "clear", "restore"):
+        raise ValueError(mode)
+    safe = "".join(ch for ch in token if ch.isalnum() or ch in "-_")
+    return f"""<script>
+(function () {{
+  var KEY = "{STORAGE_KEY}", MODE = "{mode}", TOKEN = "{safe}";
+  var w = window.parent || window, st, ss;
+  try {{ st = w.localStorage; ss = w.sessionStorage; }} catch (e) {{
+    try {{ st = window.localStorage; ss = window.sessionStorage; }} catch (e2) {{ return; }}
+  }}
+  try {{
+    if (MODE === "save") {{ st.setItem(KEY, TOKEN); return; }}
+    if (MODE === "clear") {{ st.removeItem(KEY); return; }}
+    var saved = st.getItem(KEY);
+    if (!saved) return;
+    var u = new URL(w.location.href);
+    if (u.searchParams.get("{PARAM}")) return;
+    var last = Number(ss && ss.getItem("btc_radar_restore_at") || 0);
+    if (Date.now() - last < 15000) return;
+    if (ss) ss.setItem("btc_radar_restore_at", String(Date.now()));
+    u.searchParams.set("{PARAM}", saved);
+    w.location.replace(u.toString());
+  }} catch (e) {{}}
+}})();
+</script>"""
+'''
+
 
 def _load_radar() -> None:
-    """Register the embedded modules as the in-memory package `radar` (once per process)."""
+    """Register the embedded modules as the in-memory package `radar`.
+
+    Streamlit Cloud runs a new commit in the same Python process, so modules from an older
+    version of this file can still sit in sys.modules. They are replaced when the code differs.
+    """
+    import hashlib
+
+    bundle_id = hashlib.sha1("".join(_SOURCES[k] for k in ["__init__", *_ORDER]).encode("utf-8")).hexdigest()
     pkg = sys.modules.get("radar")
-    if pkg is not None and getattr(pkg, "_bundled", False):
+    if pkg is not None and getattr(pkg, "_bundle_id", None) == bundle_id:
         return
+    for name in [n for n in sys.modules if n == "radar" or n.startswith("radar.")]:
+        del sys.modules[name]
     pkg = types.ModuleType("radar")
     pkg.__path__ = []
     pkg.__package__ = "radar"
@@ -2616,6 +2933,7 @@ def _load_radar() -> None:
         exec(compile(_SOURCES[short], module.__file__, "exec"), module.__dict__)
         setattr(pkg, short, module)
     pkg._bundled = True
+    pkg._bundle_id = bundle_id
 
 
 _load_radar()
@@ -2645,17 +2963,22 @@ try:
 except Exception:  # noqa: BLE001 - no secrets file is fine
     pass
 
-from radar import config, feed, ui, ui_v51, v51  # noqa: E402
+from radar import config, feed, store, ui, ui_v51, v51  # noqa: E402
 from radar.cache import DiskCache  # noqa: E402
 from radar.collect import collect_all  # noqa: E402
 from radar.engine import MATRIX, cycle_phase, decide  # noqa: E402
 from radar.metrics import build_metrics  # noqa: E402
 
 UTC = timezone.utc
-DARK = dict(template="plotly_dark", paper_bgcolor="#0D131A", plot_bgcolor="#0D131A",
-            font=dict(family="IBM Plex Sans Arabic, sans-serif", color="#F3F6F9"),
-            margin=dict(l=12, r=12, t=56, b=12), hovermode="x unified",
+DARK = dict(template="plotly_dark", paper_bgcolor="#0C121A", plot_bgcolor="#0C121A",
+            font=dict(family="IBM Plex Sans Arabic, sans-serif", color="#EEF3F8"),
+            margin=dict(l=10, r=10, t=56, b=10), hovermode="x unified", dragmode=False,
+            hoverlabel=dict(bgcolor="#111A24", bordercolor="#F7931A", font=dict(color="#EEF3F8")),
             legend=dict(orientation="h", x=1, xanchor="right", y=1.0, yanchor="bottom", bgcolor="rgba(0,0,0,0)"))
+# Touching a chart shows the values; it never zooms, pans or selects (a stray drag used to zoom into
+# an empty range, which looked like the chart had disappeared).
+CHART_CONFIG = {"displayModeBar": False, "scrollZoom": False, "doubleClick": False, "showTips": False,
+                "responsive": True, "staticPlot": False}
 
 
 @st.cache_resource
@@ -2668,10 +2991,12 @@ def html(block: str) -> None:
 
 
 def show(fig) -> None:
+    fig.update_xaxes(fixedrange=True)
+    fig.update_yaxes(fixedrange=True)
     try:
-        st.plotly_chart(fig, width="stretch", config={"displayModeBar": False})
+        st.plotly_chart(fig, width="stretch", theme=None, config=CHART_CONFIG)
     except TypeError:  # older Streamlit
-        st.plotly_chart(fig, use_container_width=True, config={"displayModeBar": False})
+        st.plotly_chart(fig, use_container_width=True, theme=None, config=CHART_CONFIG)
 
 
 def _title(text: str) -> dict:
@@ -2747,14 +3072,47 @@ def bars_chart(points: list, title: str, unit: str, line: float | None = None, s
 
 
 # ------------------------------------------------------------------ portfolio (session + Secrets)
+def bridge(mode: str, token: str = "") -> None:
+    """Run the hidden script that keeps the portfolio on this phone (see radar/store.py)."""
+    try:
+        import streamlit.components.v1 as components
+
+        components.html(store.bridge_html(mode, token), height=0)
+    except Exception:  # noqa: BLE001 - the address still keeps the portfolio
+        pass
+
+
 def load_portfolio() -> dict | None:
-    if "portfolio" in st.session_state:
+    """This session's save, then the page address (?p=), then Secrets; else ask the phone for it."""
+    if st.session_state.get("portfolio"):
         return st.session_state["portfolio"]
+    token = st.query_params.get(store.PARAM)
+    from_link = store.decode(token) if token else None
+    if from_link:
+        st.session_state["portfolio"] = from_link
+        return from_link
     try:
         saved = st.secrets.get("portfolio")
     except Exception:  # noqa: BLE001 - no secrets file
         saved = None
-    return {k: saved[k] for k in saved} if saved else None
+    if saved:
+        return {k: saved[k] for k in saved}
+    bridge("restore")
+    return None
+
+
+def save_portfolio(new: dict) -> None:
+    token = store.encode(new)
+    st.session_state["portfolio"] = new
+    st.query_params[store.PARAM] = token
+    st.session_state["bridge_save"] = token
+
+
+def clear_portfolio() -> None:
+    st.session_state.pop("portfolio", None)
+    if store.PARAM in st.query_params:
+        del st.query_params[store.PARAM]
+    st.session_state["bridge_clear"] = True
 
 
 def _toml(p: dict) -> str:
@@ -2818,7 +3176,7 @@ def portfolio_form(current: dict | None) -> None:
             hr_cash = c3.number_input("النقد المتراكم لها ($)", min_value=0.0, value=f("hr_cash"), step=5.0)
             hr_done = c4.selectbox("بيع 50% عند 2x", [0, 2], index=1 if f("hr_done") >= 2 else 0,
                                    format_func=lambda x: "نُفذ" if x else "لم يُنفذ")
-            saved = st.form_submit_button("احفظ محفظتي")
+            saved = st.form_submit_button("احفظ محفظتي", use_container_width=True)
         if saved:
             new = {"start_date": start.isoformat() if start else "", "monthly": monthly, "tranche": tranche,
                    "tranches_total": int(total), "tranches_done": int(done), "last_tranche": last.isoformat() if last else "",
@@ -2829,26 +3187,43 @@ def portfolio_form(current: dict | None) -> None:
                 new.update({f"{k}_units": units, f"{k}_cost": cost, f"{k}_done": lvl})
                 if p.get(f"{k}_peak") is not None:
                     new[f"{k}_peak"] = p[f"{k}_peak"]
-            st.session_state["portfolio"] = new
-            st.success("تم الحفظ لهذه الجلسة، وكل القواعد تُحسب من جديد.")
-            st.rerun(scope="fragment")
+            save_portfolio(new)
+            st.rerun()
         if current:
-            st.markdown("لحفظ محفظتك بشكل دائم: افتح إعدادات التطبيق في Streamlit Cloud ← **Secrets**، والصق هذا النص ثم احفظ:")
+            if st.button("امسح محفظتي من هذا الهاتف", key="clear_portfolio"):
+                clear_portfolio()
+                st.rerun()
+            st.caption("تُحفظ محفظتك في هذا الهاتف وفي رابط الصفحة فقط، ولا تُرسل إلى أي خادم. لا تشارك رابطاً فيه ‎?p= مع أحد. "
+                       "للحفظ على كل أجهزتك: الصق هذا النص في Settings ← Secrets في Streamlit Cloud.")
             st.code(_toml(current), language="toml")
 
 
 html(ui.CSS)
 html(ui_v51.CSS)
+for _flag, _mode in (("bridge_save", "save"), ("bridge_clear", "clear")):
+    if st.session_state.get(_flag):
+        bridge(_mode, st.session_state.pop(_flag) if _mode == "save" else "")
+        st.session_state.pop(_flag, None)
+
+
+@st.fragment(run_every=config.TICKER_SECONDS)
+def price_bar() -> None:
+    data = collect_all(get_cache(), keys=["coins"], wait=5)
+    coins = data["coins"]
+    html(ui_v51.ticker(coins.payload or {}, coins if coins.ok else None))
 
 
 @st.fragment(run_every=config.REFRESH_SECONDS)
 def dashboard() -> None:
     head, action = st.columns([5, 1], vertical_alignment="bottom")
     with action:
-        force = st.button("تحديث الآن ↻", help="يتجاوز الذاكرة المؤقتة ويطلب كل المصادر من جديد")
+        force = st.button("تحديث الآن ↻", key="refresh", help="يطلب كل المصادر من جديد")
 
-    with st.spinner("جلب البيانات المباشرة…"):
-        data = collect_all(get_cache(), force=force)
+    if force:
+        with st.spinner("جلب البيانات من جديد…"):
+            data = collect_all(get_cache(), force=True)
+    else:
+        data = collect_all(get_cache())
     now = datetime.now(UTC)
     metrics, ctx = build_metrics(data, now)
     signal = decide(metrics)
@@ -2871,7 +3246,7 @@ def dashboard() -> None:
         html(ui_v51.rule_card(res["rules"], res["feed"], ctx.get("price")))
         left, right = st.columns([1, 1.25], gap="medium")
         with left:
-            html(ui_v51.conditions_card(res["rules"]))
+            html(ui_v51.conditions_card(res["rules"], res["feed"]))
         with right:
             html(ui_v51.buy_card(res["dca"]))
         html(ui_v51.switches_card(res["rules"], res["feed"], stables))
@@ -2914,4 +3289,6 @@ def dashboard() -> None:
     html(ui.footer())
 
 
+html(ui.title())
+price_bar()
 dashboard()
