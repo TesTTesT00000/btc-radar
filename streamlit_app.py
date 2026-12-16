@@ -5630,30 +5630,33 @@ def lab_verdict(period: dict | None) -> str:
 # ======================================================================
 # radar/scenarios.py
 # ======================================================================
-_SOURCES['scenarios'] = r'''"""90-day scenarios: a probabilistic picture of the next three months, built only from Bitcoin's own history.
+_SOURCES['scenarios'] = r'''"""Scenarios for the next 3 months, 1 year or 3 years, built only from Bitcoin's own history.
 
 Context only, like the Cycles and Bonds tabs: nothing here changes a rule, an amount or a date in the Today tab.
 
-Method (conditional block bootstrap on historical analogs)
-1. State of the market each day since 2010, three numbers:
-   valuation  log(MVRV)                        (Coin Metrics)
+Method (conditional, volatility-normalised block bootstrap on historical analogs)
+1. State of the market each day since 2010:
+   valuation  log(MVRV)                                  (Coin Metrics)
    trend      log(close / 200-day average)
    volatility log(30-day realised volatility, annualised)
+   cycle      position in the halving cycle (sine and cosine of the share of ~4 years elapsed);
+              used for the 1- and 3-year horizons, where the halving cycle dominates.
    Each is standardised (z-score) with the history known on that day.
-2. Analogs: the 80 past days whose state is closest to today's (Euclidean distance on the z-scores), at least
-   5 days apart so one week cannot fill the list, and only days whose next 90 days are fully known.
-   A Gaussian kernel gives closer days more weight.
-3. Monte Carlo: 20,000 paths of 90 daily steps. Each path is cut into 9 blocks of 10 days; block j is the
-   j-th ten days after an analog drawn by weight. Blocks keep the day-to-day structure of real markets
-   (crash then rebound, quiet drift); mixing analogs gives more paths than there are analogs.
-4. Scenarios are defined on the 90-day result: bear 15% or more down, bull 15% or more up, base in between.
-   Their probabilities are the shares of paths. Touch probabilities use the daily closes of each path.
-5. Validation: every 30 days since 2014 the same analog method is run with only the data known on that
-   day, and compared with what happened 90 days later: band coverage and a Brier score against the
-   unconditional distribution (all past 90-day results, equally weighted).
+2. Analogs: the 80 past days whose state is closest to today's, at least 5 days apart, from 2012 on, and only
+   days whose whole horizon is already known. A Gaussian kernel gives closer days more weight.
+3. Volatility normalisation: each analog's later returns are multiplied by (today's 1-year volatility ÷ its
+   1-year volatility then), clipped to 0.4-1.5. Bitcoin's swings, up and down, have shrunk as it grew; this puts
+   old cycles on today's scale (filtered historical simulation) instead of replaying 2013-sized moves.
+4. Monte Carlo: paths made of 10-day blocks; block j is the j-th ten days after an analog drawn by weight.
+   Blocks keep the shape of real markets (crash, rebound, drift); mixing analogs gives more paths than analogs.
+5. Scenarios on the result at the horizon (3 months ±15%; 1 year -33% / +50%; 3 years halving / doubling).
+   Probabilities are shares of paths. Touch probabilities use each path's daily closes.
+6. Validation: every 30 days since 2014 the same method runs with only the data known that day and is compared
+   with what happened: band coverage, and a Brier score against the unconditional distribution (every past
+   result, equally weighted and normalised the same way). For 3 years this rests on very few cycles; the tab
+   says how many independent results there are.
 
-The engine never sees news, prices of other assets or macro data: those are listed apart as signposts.
-Seeds come from the date of the last data point, so the picture is stable for a day and changes with new data.
+Seeds come from the date of the last daily close, so the picture holds for the day and changes with new data.
 """
 from __future__ import annotations
 
@@ -5661,19 +5664,33 @@ from datetime import date, timedelta
 
 import numpy as np
 
-HORIZON = 90
-PATHS = 20_000
 BLOCK = 10
 K_ANALOGS = 80
 MIN_GAP = 5
 START = "2012-01-01"          # analogs from here on: before 2012 the market was too thin to compare
 EVAL_START = "2014-01-01"
-EVAL_STEP = 30
 MIN_CANDIDATES = 365
-BUCKET = 0.15
+CHUNK = 2500
+VAL_PATHS = 600
+EVAL_STEPS = {90: 30, 365: 30, 1095: 60}
+SCALE_CLIP = (0.4, 1.5)
+HALVINGS = ("2009-01-03", "2012-11-28", "2016-07-09", "2020-05-11", "2024-04-20")
+CYCLE_DAYS = 1458
 QUANTS = (10, 25, 50, 75, 90)
+
+# days, paths, sampling step for touch/fan (days), bucket edges as simple returns, labels
+HORIZONS = {
+    1095: {"days": 1095, "paths": 10_000, "step": 7, "edges": (-0.5, 1.0), "label": "3 سنوات", "after": "بعد 3 سنوات",
+           "within": "خلال 3 سنوات", "cycle": True,
+           "bucket": ("انخفاض إلى النصف أو أسوأ", "بين النصف والضعف", "تضاعف أو أكثر")},
+    365: {"days": 365, "paths": 10_000, "step": 7, "edges": (-1 / 3, 0.5), "label": "سنة", "after": "بعد سنة",
+          "within": "خلال سنة", "cycle": True,
+          "bucket": ("هبوط الثلث أو أكثر", "بين −33% و+50%", "صعود 50% أو أكثر")},
+    90: {"days": 90, "paths": 20_000, "step": 1, "edges": (-0.15, 0.15), "label": "3 أشهر", "after": "بعد 90 يوماً",
+         "within": "خلال 90 يوماً", "cycle": False,
+         "bucket": ("هبوط 15% أو أكثر", "بين −15% و+15%", "صعود 15% أو أكثر")},
+}
 SCEN = (("bear", "الهابط", "#FF5A5F"), ("base", "الأساسي", "#4DA3FF"), ("bull", "الصاعد", "#2BD67B"))
-FEATURE_NAMES = ("التقييم (MVRV)", "الاتجاه (السعر ÷ متوسط 200 يوم)", "التقلب (30 يوماً)")
 
 
 # ------------------------------------------------------------------ inputs
@@ -5697,34 +5714,52 @@ def _clean(long_rows) -> tuple[list[str], np.ndarray, np.ndarray]:
     return days, np.asarray(close, dtype=float), np.asarray(mvrv, dtype=float)
 
 
-def features(close: np.ndarray, mvrv: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Daily log returns (ret[i] = log c[i] / c[i-1], ret[0] = 0) and the state matrix (n x 3, NaN until known)."""
+def _rolling_vol(ret: np.ndarray, window: int) -> np.ndarray:
+    n = len(ret)
+    out = np.full(n, np.nan)
+    if n > window:
+        win = np.lib.stride_tricks.sliding_window_view(ret[1:], window)
+        out[window:] = win.std(axis=1, ddof=1) * np.sqrt(365)
+    return out
+
+
+def _cycle_phase(days: list[str]) -> np.ndarray:
+    ords = np.array([date.fromisoformat(d).toordinal() for d in days])
+    hv = np.array([date.fromisoformat(h).toordinal() for h in HALVINGS])
+    last = hv[np.searchsorted(hv, ords, side="right") - 1]
+    return ((ords - last) / CYCLE_DAYS) % 1.0
+
+
+def features(close: np.ndarray, mvrv: np.ndarray, days: list[str] | None = None):
+    """Daily log returns (ret[i] = log c[i]/c[i-1], ret[0] = 0), the state matrix (n x 5, NaN until known)
+    and the 1-year volatility used to normalise returns."""
     n = len(close)
     lc = np.log(close)
     ret = np.zeros(n)
     ret[1:] = np.diff(lc)
-    f = np.full((n, 3), np.nan)
+    f = np.full((n, 5), np.nan)
     with np.errstate(invalid="ignore", divide="ignore"):
         f[:, 0] = np.log(mvrv)
     if n >= 200:
         cs = np.concatenate([[0.0], np.cumsum(close)])
-        ma = (cs[200:] - cs[:-200]) / 200
-        f[199:, 1] = lc[199:] - np.log(ma)
-    if n >= 31:
-        win = np.lib.stride_tricks.sliding_window_view(ret[1:], 30)
-        f[30:, 2] = np.log(np.maximum(win.std(axis=1, ddof=1) * np.sqrt(365), 1e-6))
-    return ret, f
+        f[199:, 1] = lc[199:] - np.log((cs[200:] - cs[:-200]) / 200)
+    f[:, 2] = np.log(np.maximum(_rolling_vol(ret, 30), 1e-6))
+    if days is not None:
+        ph = _cycle_phase(days)
+        f[:, 3], f[:, 4] = np.sin(2 * np.pi * ph), np.cos(2 * np.pi * ph)
+    else:
+        f[:, 3:] = 0.0
+    return ret, f, _rolling_vol(ret, 365)
 
 
-def _forward(ret: np.ndarray, idx: np.ndarray) -> np.ndarray:
-    """The 90 daily returns after each index (rows of the result)."""
-    return ret[idx[:, None] + np.arange(1, HORIZON + 1)[None, :]]
+def _weights(cycle: bool) -> np.ndarray:
+    return np.array([1.0, 1.0, 1.0] + ([np.sqrt(0.5)] * 2 if cycle else [0.0, 0.0]))
 
 
-def _neighbors(f: np.ndarray, cand: np.ndarray, x: np.ndarray, mu: np.ndarray, sd: np.ndarray):
+def _neighbors(f, cand, x, mu, sd, fw):
     """The K nearest candidate days (at least MIN_GAP apart) and their kernel weights."""
-    z = (f[cand] - mu) / sd
-    d = np.sqrt(((z - (x - mu) / sd) ** 2).sum(axis=1))
+    z = (f[cand] - mu) / sd * fw
+    d = np.sqrt(((z - (x - mu) / sd * fw) ** 2).sum(axis=1))
     order = np.argsort(d, kind="stable")
     chosen, taken = [], np.zeros(len(f) + MIN_GAP + 1, dtype=bool)
     for o in order:
@@ -5742,6 +5777,22 @@ def _neighbors(f: np.ndarray, cand: np.ndarray, x: np.ndarray, mu: np.ndarray, s
     return cand[sel], w / w.sum(), dist
 
 
+def _scale(vol1y: np.ndarray, now_i: int, idx: np.ndarray) -> np.ndarray:
+    """Today's 1-year volatility over the analog's, clipped; 1 where either is unknown."""
+    v_now, v_then = vol1y[now_i], vol1y[idx]
+    s = np.where(np.isfinite(v_then) & (v_then > 0) & np.isfinite(v_now), v_now / np.where(v_then > 0, v_then, 1), 1.0)
+    return np.clip(s, *SCALE_CLIP)
+
+
+def _sample(ret, starts, w, scale, n_paths, nb, H, rng) -> np.ndarray:
+    """Block bootstrap: n_paths x H daily returns; block j of a path is days 10j+1..10j+10 after a start day drawn
+    by weight, multiplied by that day's volatility scale."""
+    pick = rng.choice(len(starts), size=(n_paths, nb), p=w)
+    pos = (starts[pick][:, :, None] + (1 + BLOCK * np.arange(nb))[None, :, None] + np.arange(BLOCK)[None, None, :])
+    r = ret[pos] * scale[pick][:, :, None]
+    return r.reshape(n_paths, nb * BLOCK)[:, :H]
+
+
 def _wquant(values: np.ndarray, weights: np.ndarray, qs) -> np.ndarray:
     order = np.argsort(values)
     v, w = values[order], weights[order]
@@ -5749,11 +5800,11 @@ def _wquant(values: np.ndarray, weights: np.ndarray, qs) -> np.ndarray:
     return np.interp(np.asarray(qs) / 100.0, c, v)
 
 
-def _buckets(r90: np.ndarray) -> np.ndarray:
-    """0 bear, 1 base, 2 bull for 90-day log returns."""
-    out = np.ones(len(r90), dtype=int)
-    out[r90 <= np.log(1 - BUCKET)] = 0
-    out[r90 >= np.log(1 + BUCKET)] = 2
+def _buckets(r: np.ndarray, edges) -> np.ndarray:
+    """0 bear, 1 base, 2 bull for log returns at the horizon."""
+    out = np.ones(len(r), dtype=int)
+    out[r <= np.log1p(edges[0])] = 0
+    out[r >= np.log1p(edges[1])] = 2
     return out
 
 
@@ -5761,71 +5812,95 @@ def _shift(day: str, n: int) -> str:
     return (date.fromisoformat(day) + timedelta(days=n)).isoformat()
 
 
+def _setup(days, close, mvrv, horizon):
+    """Shared by the run and the validation: returns, states, which days are usable, and the forward length."""
+    hz = HORIZONS[horizon]
+    ret, f, vol1y = features(close, mvrv, days)
+    ok = np.isfinite(f[:, :3]).all(axis=1) & np.isfinite(vol1y)
+    nb = -(-hz["days"] // BLOCK)
+    return hz, ret, f, vol1y, ok, nb * BLOCK, nb
+
+
 # ------------------------------------------------------------------ the engine
-def run(long_rows) -> dict | None:
+def run(long_rows, horizon: int = 90) -> dict | None:
     """Everything that does not depend on today's live price (cached until new daily data arrives)."""
+    if horizon not in HORIZONS:
+        raise ValueError(horizon)
     days, close, mvrv = _clean(long_rows)
     n = len(days)
     if n < 600:
         return None
-    ret, f = features(close, mvrv)
-    ok = np.isfinite(f).all(axis=1)
-    last = int(np.flatnonzero(ok)[-1]) if ok.any() else -1
-    if last < 0:
+    hz, ret, f, vol1y, ok, length, nb = _setup(days, close, mvrv, horizon)
+    H = hz["days"]
+    if not ok.any():
         return None
+    last = int(np.flatnonzero(ok)[-1])
     start = next((i for i, d in enumerate(days) if d >= START), n)
-    cand = np.flatnonzero(ok[:n - HORIZON])
+    cand = np.flatnonzero(ok[:max(0, n - length)])
     cand = cand[cand >= start]
     if len(cand) < MIN_CANDIDATES:
         return None
+    fw = _weights(hz["cycle"])
     hist = ok[start:last + 1]
     fh = f[start:last + 1][hist]
     mu, sd = fh.mean(axis=0), np.maximum(fh.std(axis=0), 1e-9)
-    x = f[last]
-    idx, w, dist = _neighbors(f, cand, x, mu, sd)
-    fwd = _forward(ret, idx).astype(np.float32)
+    idx, w, dist = _neighbors(f, cand, f[last], mu, sd, fw)
+    scale = _scale(vol1y, last, idx)
+    fwd = (ret[idx[:, None] + np.arange(1, H + 1)[None, :]] * scale[:, None]).astype(np.float32)
 
-    rng = np.random.default_rng(int(days[-1].replace("-", "")))
-    nb = HORIZON // BLOCK
-    pick = rng.choice(len(idx), size=(PATHS, nb), p=w)
-    blocks = fwd.reshape(len(idx), nb, BLOCK)
-    paths = blocks[pick, np.arange(nb)[None, :]].reshape(PATHS, HORIZON)
-    cum = np.cumsum(paths, axis=1, dtype=np.float32)
-    end = cum[:, -1]
-    bucket = _buckets(end)
-
-    fan = np.percentile(cum, QUANTS, axis=0)
+    step = hz["step"]
+    cols = np.arange(step - 1, H, step)
+    if cols[-1] != H - 1:
+        cols = np.append(cols, H - 1)
+    edges = np.concatenate([[0], cols + 1])
+    rng = np.random.default_rng(int(days[-1].replace("-", "")) + horizon)
+    P = hz["paths"]
+    end = np.empty(P, dtype=np.float32)
+    s_cum = np.empty((P, len(cols)), dtype=np.float32)
+    s_min = np.empty((P, len(cols)), dtype=np.float32)
+    s_max = np.empty((P, len(cols)), dtype=np.float32)
+    for a in range(0, P, CHUNK):
+        m = min(CHUNK, P - a)
+        cum = np.cumsum(_sample(ret, idx, w, scale, m, nb, H, rng), axis=1).astype(np.float32)
+        end[a:a + m] = cum[:, -1]
+        s_cum[a:a + m] = cum[:, cols]
+        s_min[a:a + m] = np.minimum.reduceat(cum, edges[:-1], axis=1)
+        s_max[a:a + m] = np.maximum.reduceat(cum, edges[:-1], axis=1)
+    bucket = _buckets(end, hz["edges"])
+    fan = np.percentile(s_cum, QUANTS, axis=0)
+    path_min = s_min.min(axis=1)
     scen = {}
     for b, (key, name, color) in enumerate(SCEN):
-        m = bucket == b
-        share = float(m.mean())
-        if m.sum() >= 50:
-            band = np.percentile(cum[m], (25, 50, 75), axis=0)
-            ends = np.percentile(end[m], (25, 50, 75))
-            worst = float(np.median(cum[m].min(axis=1)))
-            best = float(np.median(cum[m].max(axis=1)))
-        else:
-            band, ends, worst, best = None, None, None, None
-        scen[key] = {"key": key, "name": name, "color": color, "p": share, "band": band, "ends": ends,
-                     "worst": worst, "best": best, "n": int(m.sum())}
-
-    r90_analog = fwd.sum(axis=1)
-    analogs = sorted(({"date": days[t], "weight": float(wi), "r90": float(np.expm1(r)), "dist": float(di)}
-                      for t, wi, r, di in zip(idx, w, r90_analog, dist)), key=lambda a: a["date"])
+        msk = bucket == b
+        enough = msk.sum() >= 50
+        scen[key] = {
+            "key": key, "name": name, "color": color, "p": float(msk.mean()), "n": int(msk.sum()),
+            "band": np.percentile(s_cum[msk], (25, 50, 75), axis=0) if enough else None,
+            "ends": np.percentile(end[msk], (25, 50, 75)) if enough else None,
+            "worst": float(np.median(path_min[msk])) if enough else None,
+            "best": float(np.median(s_max[msk].max(axis=1))) if enough else None,
+        }
+    r_an = fwd.sum(axis=1)
+    analogs = sorted(({"date": days[t], "weight": float(wi), "ret": float(np.expm1(r)), "dist": float(di), "scale": float(s)}
+                      for t, wi, r, di, s in zip(idx, w, r_an, dist, scale)), key=lambda a: a["date"])
+    x = f[last]
     return {
-        "as_of": days[last], "data_end": days[-1], "close": float(close[last]),
-        "closes": [(days[i], float(close[i])) for i in range(max(0, n - 200), n)],
+        "horizon": H, "hz": {k: v for k, v in hz.items()}, "as_of": days[last], "data_end": days[-1],
+        "close": float(close[last]),
+        "closes": [(days[i], float(close[i])) for i in range(max(0, n - 760), n)],
         "state": {"mvrv": float(np.exp(x[0])), "trend_pct": float(np.expm1(x[1]) * 100), "vol_pct": float(np.exp(x[2]) * 100),
-                  "z": [float(v) for v in (x - mu) / sd]},
+                  "vol1y_pct": float(vol1y[last] * 100), "phase": float(_cycle_phase([days[last]])[0])},
         "analog_state": {"mvrv": float(np.exp(np.average(f[idx, 0], weights=w))),
                          "trend_pct": float(np.expm1(np.average(f[idx, 1], weights=w)) * 100),
-                         "vol_pct": float(np.exp(np.average(f[idx, 2], weights=w)) * 100)},
+                         "vol_pct": float(np.exp(np.average(f[idx, 2], weights=w)) * 100),
+                         "phase": float(np.average(_cycle_phase([days[t] for t in idx]), weights=w)),
+                         "scale": float(np.average(scale, weights=w))},
         "anchors": _anchors(close, mvrv, last),
-        "fan": fan, "end": end, "low": cum.min(axis=1), "high": cum.max(axis=1), "scen": scen,
-        "analogs": analogs, "episodes": episodes(analogs), "n_candidates": int(len(cand)),
-        "paths": PATHS, "horizon": HORIZON, "block": BLOCK, "k": int(len(idx)),
-        "vol_used": float(np.std(paths) * np.sqrt(365) * 100),
-        "validation": validate(days, ret, f, ok, start),
+        "step_days": [int(c) + 1 for c in cols], "fan": fan, "end": end, "s_min": s_min, "s_max": s_max,
+        "path_min": path_min, "scen": scen, "analogs": analogs, "episodes": episodes(analogs),
+        "n_candidates": int(len(cand)), "paths": P, "block": BLOCK, "k": int(len(idx)),
+        "vol_used": float(fwd.std() * np.sqrt(365) * 100),
+        "validation": validate(days, ret, f, vol1y, ok, start, horizon),
     }
 
 
@@ -5834,7 +5909,7 @@ def _anchors(close: np.ndarray, mvrv: np.ndarray, last: int) -> dict:
     rp = float(close[valid[-1]] / mvrv[valid[-1]]) if len(valid) else None
     ma200 = float(close[last - 199:last + 1].mean()) if last >= 199 else None
     return {"realized": rp, "b_trigger": None if rp is None else rp * 0.80,
-            "thesis": None if rp is None else rp * 0.70, "ma200": ma200}
+            "thesis": None if rp is None else rp * 0.70, "ma200": ma200, "ath": float(close.max())}
 
 
 def episodes(analogs: list[dict]) -> list[dict]:
@@ -5844,44 +5919,50 @@ def episodes(analogs: list[dict]) -> list[dict]:
         if out and (date.fromisoformat(a["date"]) - date.fromisoformat(out[-1]["end"])).days <= 45:
             e = out[-1]
             e["end"], e["weight"] = a["date"], e["weight"] + a["weight"]
-            e["r90s"].append((a["r90"], a["weight"]))
+            e["rets"].append(a["ret"])
         else:
-            out.append({"start": a["date"], "end": a["date"], "weight": a["weight"], "r90s": [(a["r90"], a["weight"])]})
+            out.append({"start": a["date"], "end": a["date"], "weight": a["weight"], "rets": [a["ret"]]})
     for e in out:
-        rs = np.array([r for r, _ in e.pop("r90s")])
-        e["r90_median"] = float(np.median(rs))
+        rs = np.array(e.pop("rets"))
+        e["ret_median"] = float(np.median(rs))
         e["count"] = int(len(rs))
     return sorted(out, key=lambda e: -e["weight"])
 
 
-def validate(days: list[str], ret: np.ndarray, f: np.ndarray, ok: np.ndarray, start: int) -> dict | None:
+def validate(days, ret, f, vol1y, ok, start, horizon) -> dict | None:
     """Point-in-time test of the analog distribution every 30 days (see the module notes)."""
+    hz = HORIZONS[horizon]
+    H = hz["days"]
+    fw = _weights(hz["cycle"])
     n = len(days)
-    r90_all = np.full(n, np.nan)
-    if n > HORIZON:
+    r_all = np.full(n, np.nan)
+    if n > H:
         cs = np.concatenate([[0.0], np.cumsum(ret)])
-        r90_all[:n - HORIZON] = cs[HORIZON + 1:n + 1] - cs[1:n - HORIZON + 1]
+        r_all[:n - H] = cs[H + 1:n + 1] - cs[1:n - H + 1]
     first_eval = next((i for i, d in enumerate(days) if d >= EVAL_START), n)
+    nb = -(-H // BLOCK)
+    length = nb * BLOCK
+    rng = np.random.default_rng(horizon)
     rows = []
-    for e in range(first_eval, n - HORIZON, EVAL_STEP):
+    for e in range(first_eval, n - H, EVAL_STEPS[horizon]):
         if not ok[e]:
             continue
-        cand = np.flatnonzero(ok[:e - HORIZON + 1])
+        cand = np.flatnonzero(ok[:max(0, e - length + 1)])
         cand = cand[cand >= start]
         if len(cand) < MIN_CANDIDATES:
             continue
         fh = f[start:e + 1][ok[start:e + 1]]
         mu, sd = fh.mean(axis=0), np.maximum(fh.std(axis=0), 1e-9)
-        idx, w, _ = _neighbors(f, cand, f[e], mu, sd)
-        rc, ru = r90_all[idx], r90_all[cand]
-        wu = np.full(len(cand), 1.0 / len(cand))
-        qc, qu = _wquant(rc, w, (10, 25, 75, 90)), _wquant(ru, wu, (10, 25, 75, 90))
-        bc, bu = _buckets(rc), _buckets(ru)
-        pc = np.array([w[bc == b].sum() for b in range(3)])
-        pu = np.array([wu[bu == b].sum() for b in range(3)])
-        real = r90_all[e]
+        idx, w, _ = _neighbors(f, cand, f[e], mu, sd, fw)
+        # the same simulation as today's picture, with fewer paths, for the method and for the unconditional baseline
+        rc = _sample(ret, idx, w, _scale(vol1y, e, idx), VAL_PATHS, nb, H, rng).sum(axis=1)
+        ru = _sample(ret, cand, np.full(len(cand), 1.0 / len(cand)), _scale(vol1y, e, cand), VAL_PATHS, nb, H, rng).sum(axis=1)
+        qc, qu = np.percentile(rc, (10, 25, 75, 90)), np.percentile(ru, (10, 25, 75, 90))
+        pc = np.bincount(_buckets(rc, hz["edges"]), minlength=3) / len(rc)
+        pu = np.bincount(_buckets(ru, hz["edges"]), minlength=3) / len(ru)
+        real = r_all[e]
         o = np.zeros(3)
-        o[_buckets(np.array([real]))[0]] = 1
+        o[_buckets(np.array([real]), hz["edges"])[0]] = 1
         rows.append((days[e], real, qc, qu, ((pc - o) ** 2).sum(), ((pu - o) ** 2).sum()))
     if len(rows) < 8:
         return None
@@ -5891,8 +5972,9 @@ def validate(days: list[str], ret: np.ndarray, f: np.ndarray, ok: np.ndarray, st
     cover = lambda q, lo, hi: float(((real >= q[:, lo]) & (real <= q[:, hi])).mean())  # noqa: E731
     brier_c = float(np.mean([r[4] for r in rows]))
     brier_u = float(np.mean([r[5] for r in rows]))
+    span = (date.fromisoformat(rows[-1][0]) - date.fromisoformat(rows[0][0])).days
     return {
-        "n": len(rows), "from": rows[0][0], "to": rows[-1][0],
+        "n": len(rows), "from": rows[0][0], "to": rows[-1][0], "independent": int(span // H) + 1,
         "cover80": cover(qc, 0, 3), "cover50": cover(qc, 1, 2),
         "cover80_u": cover(qu, 0, 3), "cover50_u": cover(qu, 1, 2),
         "width80": float(np.median(np.expm1(qc[:, 3]) - np.expm1(qc[:, 0]))),
@@ -5902,45 +5984,57 @@ def validate(days: list[str], ret: np.ndarray, f: np.ndarray, ok: np.ndarray, st
 
 
 # ------------------------------------------------------------------ in today's prices
-def at_price(sc: dict | None, spot: float | None) -> dict | None:
-    """The cached picture in dollars from today's price (the live price when there is one)."""
+LEVELS = (("b_trigger", "حد الشرط ب (MVRV 0.80)", True), ("thesis", "خط موت الفرضية (MVRV 0.70)", True),
+          ("realized", "السعر المحقق (MVRV 1)", False), ("ma200", "متوسط 200 يوم", False),
+          ("ath", "أعلى إغلاق في التاريخ", False))
+
+
+def at_price(sc: dict | None, spot: float | None, extra_levels: list[tuple] | None = None) -> dict | None:
+    """The cached picture in dollars from today's price (the live price when there is one).
+
+    extra_levels: (key, name, price, below) for levels of your own, such as the exit ladder of your BTC."""
     if not sc:
         return None
     s0 = float(spot) if spot and spot > 0 else sc["close"]
     start = sc["data_end"]
-    fwd_days = [_shift(start, i) for i in range(1, HORIZON + 1)]
+    xdays = [_shift(start, d) for d in sc["step_days"]]
     fan = {q: [s0 * float(np.exp(v)) for v in row] for q, row in zip(QUANTS, sc["fan"])}
     scen = []
-    for key, name, color in SCEN:
+    for b, (key, name, color) in enumerate(SCEN):
         s = sc["scen"][key]
         item = {k: s[k] for k in ("key", "name", "color", "p", "n")}
+        item["label"] = sc["hz"]["bucket"][b]
         if s["band"] is not None:
             item["band"] = {q: [s0 * float(np.exp(v)) for v in row] for q, row in zip((25, 50, 75), s["band"])}
             item["ends"] = [s0 * float(np.exp(v)) for v in s["ends"]]
             item["worst_pct"] = float(np.expm1(s["worst"]) * 100)
             item["best_pct"] = float(np.expm1(s["best"]) * 100)
         scen.append(item)
-    a = sc["anchors"]
+    wanted = [(k, nm, sc["anchors"].get(k), below) for k, nm, below in LEVELS] + list(extra_levels or [])
     levels = []
-    for key, name, below in (("b_trigger", "حد الشرط ب (MVRV 0.80)", True), ("thesis", "خط موت الفرضية (MVRV 0.70)", True),
-                             ("realized", "السعر المحقق (MVRV 1)", False), ("ma200", "متوسط 200 يوم", False)):
-        lvl = a.get(key)
-        if not lvl:
+    for key, name, lvl, below in wanted:
+        if not lvl or lvl <= 0:
             continue
         g = float(np.log(lvl / s0))
-        if below:
-            p = 1.0 if g >= 0 else float((sc["low"] <= g).mean())
-        else:
-            p = 1.0 if g <= 0 else float((sc["high"] >= g).mean())
-        levels.append({"key": key, "name": name, "price": lvl, "dist_pct": (lvl / s0 - 1) * 100, "below": below,
-                       "p_touch": p, "already": (g >= 0) if below else (g <= 0),
+        hit = (sc["s_min"] <= g) if below else (sc["s_max"] >= g)
+        already = (g >= 0) if below else (g <= 0)
+        touched = hit.any(axis=1)
+        p = 1.0 if already else float(touched.mean())
+        first = None
+        if not already and touched.sum() >= 50:
+            first = _shift(start, sc["step_days"][int(np.median(hit[touched].argmax(axis=1)))])
+        levels.append({"key": key, "name": name, "price": float(lvl), "dist_pct": (lvl / s0 - 1) * 100, "below": below,
+                       "p_touch": p, "already": already, "first": first,
                        "p_end": float((sc["end"] <= g).mean()) if below else float((sc["end"] >= g).mean())})
     end = sc["end"]
+    H = sc["horizon"]
+    med = s0 * float(np.exp(np.median(end)))
     return {
-        "spot": s0, "as_of": sc["as_of"], "days": fwd_days, "fan": fan, "scen": scen, "levels": levels,
-        "median_end": s0 * float(np.exp(np.median(end))),
-        "p10_end": s0 * float(np.exp(np.percentile(end, 10))), "p90_end": s0 * float(np.exp(np.percentile(end, 90))),
-        "p_up": float((end > 0).mean()),
+        "spot": s0, "as_of": sc["as_of"], "days": xdays, "fan": fan, "scen": scen, "levels": levels,
+        "median_end": med, "p10_end": s0 * float(np.exp(np.percentile(end, 10))),
+        "p90_end": s0 * float(np.exp(np.percentile(end, 90))), "p_up": float((end > 0).mean()),
+        "cagr_median": (med / s0) ** (365 / H) - 1 if H >= 365 else None,
+        "worst_median_pct": float(np.expm1(np.median(sc["path_min"])) * 100),
     }
 
 
@@ -6001,7 +6095,7 @@ def signposts(fs: dict | None, stables: dict | None, bonds: dict | None, liquidi
 # ======================================================================
 # radar/ui_scenarios.py
 # ======================================================================
-_SOURCES['ui_scenarios'] = r'''"""HTML for the 90-day scenarios tab (radar/scenarios.py does the math)."""
+_SOURCES['ui_scenarios'] = r'''"""HTML for the scenarios tab (radar/scenarios.py does the math): 3 months, 1 year or 3 years."""
 from __future__ import annotations
 
 from html import escape
@@ -6015,6 +6109,7 @@ background:linear-gradient(160deg,color-mix(in srgb,var(--c) 18%,var(--panel2)),
 .sc-p>span{color:var(--muted);font-size:12.5px}.sc-p>b{font-size:30px;line-height:1.1;color:var(--c)}.sc-p b .num{color:inherit}
 .sc-p small{color:var(--muted);font-size:12px;line-height:1.5}
 .sc-warn{margin:14px 0 0;padding:10px 14px;border-radius:12px;background:var(--panel2);border:1px dashed var(--line);font-size:13.5px;color:var(--muted);line-height:1.7}
+.sc-warn.strong{border-style:solid;border-color:color-mix(in srgb,var(--warn) 55%,var(--line));background:color-mix(in srgb,var(--warn) 9%,var(--panel2));color:var(--ink)}
 .sc-facts{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px;margin-top:12px}
 .sc-facts div{background:var(--panel2);border:1px solid var(--line);border-radius:12px;padding:9px 12px}
 .sc-facts>div>span{display:block;color:var(--muted);font-size:12px}.sc-facts b{font-size:15.5px}
@@ -6050,56 +6145,69 @@ def _pct(v, signed=False) -> str:
         return "—"
     if abs(v) < 0.5:
         v = 0.0
-    return (f"{v:+.0f}%" if v else "0%") if signed else f"{v:.0f}%"
+    return (f"{v:+,.0f}%" if v else "0%") if signed else f"{v:,.0f}%"
 
 
 def _j(*parts) -> str:
     return "".join(parts)
 
 
+def _month(day: str | None) -> str:
+    if not day:
+        return "—"
+    months = ("يناير", "فبراير", "مارس", "أبريل", "مايو", "يونيو", "يوليو", "أغسطس", "سبتمبر", "أكتوبر", "نوفمبر", "ديسمبر")
+    return f"{months[int(day[5:7]) - 1]} {day[:4]}"
+
+
 def unavailable(reason: str) -> str:
-    return _j('<div class="rr rr-card"><h3>السيناريوهات (90 يوماً)</h3>', f'<p class="cap">{escape(reason)}</p></div>')
+    return _j('<div class="rr rr-card"><h3>السيناريوهات</h3>', f'<p class="cap">{escape(reason)}</p></div>')
 
 
 def intro_card(p: dict, sc: dict) -> str:
     """Probabilities first, then what they rest on."""
+    hz = sc["hz"]
+    long = sc["horizon"] >= 365
     tiles = "".join(
         f'<div class="sc-p" style="--c:{COLORS[s["key"]]}"><span>{escape(s["name"])}</span><b>{_n(_pct(s["p"] * 100))}</b>'
-        f'<small>{escape(_range_label(s["key"]))}</small></div>'
+        f'<small>{escape(s["label"])}</small></div>'
         for s in p["scen"])
-    facts = (
+    facts = [
         ("السعر الآن", _usd(p["spot"])),
-        ("الوسيط بعد 90 يوماً", _usd(p["median_end"])),
+        (f"الوسيط {hz['after']}", _usd(p["median_end"])),
         ("نطاق 80% من المسارات", f'{_usd(p["p10_end"])} – {_usd(p["p90_end"])}'),
         ("احتمال الإغلاق أعلى من اليوم", _pct(p["p_up"] * 100)),
-        ("آخر بيانات يومية", sc["data_end"]),
-        ("المسارات · الحالات المشابهة", f'{sc["paths"]:,} · {sc["k"]}'),
-    )
+    ]
+    if long:
+        facts.append(("العائد السنوي للمسار الوسيط", _pct(p["cagr_median"] * 100, True)))
+    facts += [("أعمق هبوط في الطريق (الوسيط)", _pct(p["worst_median_pct"], True)),
+              ("آخر بيانات يومية", sc["data_end"]), ("المسارات · الحالات المشابهة", f'{sc["paths"]:,} · {sc["k"]}')]
     f = "".join(f'<div><span>{escape(a)}</span><b>{_n(b)}</b></div>' for a, b in facts)
+    v = sc.get("validation") or {}
+    caution = ""
+    if long:
+        caution = (f'<p class="sc-warn strong">على {escape(hz["label"])} لا يوجد في تاريخ البيتكوين إلا نحو '
+                   f'{_n(v.get("independent", "—"))} نتائج مستقلة، وعوائد كل دورة كانت أصغر من التي قبلها. لذلك عُدّلت عوائد '
+                   'الفترات القديمة حسب تقلبها، والنتيجة تصف ما حدث بعد ظروف مشابهة ولا تعد بتكراره. اقرأ النطاق قبل النسب.</p>')
     return _j(
-        '<div class="rr rr-card"><h3>السيناريوهات (90 يوماً)</h3>',
-        '<p class="cap">ثلاثة احتمالات لسعر البيتكوين بعد 90 يوماً، محسوبة من 20,000 مسار مبني من أيام تاريخية '
-        'تشبه السوق اليوم في التقييم والاتجاه والتقلب.</p>',
-        f'<div class="sc-head">{tiles}</div><div class="sc-facts">{f}</div>',
+        f'<div class="rr rr-card"><h3>السيناريوهات ({escape(hz["label"])})</h3>',
+        f'<p class="cap">ثلاثة احتمالات لسعر البيتكوين {escape(hz["after"])}، محسوبة من {sc["paths"]:,} مسار مبني من أيام '
+        'تاريخية تشبه السوق اليوم في التقييم والاتجاه والتقلب'
+        + ("، وفي موقعها من دورة التنصيف" if hz.get("cycle") else "") + '.</p>',
+        f'<div class="sc-head">{tiles}</div><div class="sc-facts">{f}</div>', caution,
         '<p class="sc-warn">محاكاة احتمالية، ليست تنبؤاً مضموناً. سياق فقط: قرارات الشراء والبيع من تبويب «اليوم» '
         'وحده، ولا يغيّر هذا التبويب أي قاعدة أو مبلغ أو موعد.</p></div>')
 
 
-def _range_label(key: str) -> str:
-    return {"bear": "هبوط 15% أو أكثر", "base": "بين −15% و+15%", "bull": "صعود 15% أو أكثر"}[key]
-
-
-def scenario_card(s: dict, posts: list[dict]) -> str:
+def scenario_card(s: dict, posts: list[dict], sc: dict) -> str:
     color = COLORS[s["key"]]
+    hz = sc["hz"]
     if s["key"] == "base":
         sup = [x for x in posts if x["lean"] == "base"]
-        inv_text = "ميل عدة مؤشرات بقوة في اتجاه واحد، صعوداً أو هبوطاً."
-        inv = []
+        inv, inv_text = [], "ميل عدة مؤشرات بقوة في اتجاه واحد، صعوداً أو هبوطاً."
     else:
         other = "bull" if s["key"] == "bear" else "bear"
         sup = [x for x in posts if x["lean"] == s["key"]]
-        inv = [x for x in posts if x["lean"] == other]
-        inv_text = ""
+        inv, inv_text = [x for x in posts if x["lean"] == other], ""
     n_paths = format(s["n"], ",")
     li = lambda xs: "".join(f'<li>{escape(x["name"])}: {_n(x["text"])}</li>' for x in xs)  # noqa: E731
     facts = ""
@@ -6111,74 +6219,100 @@ def scenario_card(s: dict, posts: list[dict]) -> str:
                    f'<div><span>أعمق هبوط وسيط في الطريق</span><b>{_n(_pct(s["worst_pct"], True))}</b></div>',
                    f'<div><span>أعلى صعود وسيط في الطريق</span><b>{_n(_pct(s["best_pct"], True))}</b></div>',
                    "</div>")
+    else:
+        facts = ('<p class="rc-note">' + ("لم ينتهِ أي مسار في هذا السيناريو." if not s["n"] else
+                 "مسارات هذا السيناريو أقل من 50، فلا يكفي عددها لرسمه أو لوصف نطاقه.") + "</p>")
+    note = "مؤشرات المتابعة لا تدخل في الاحتمال؛ تُعرض لتعرف ما الذي يقوّي السيناريو أو يضعفه."
+    if sc["horizon"] >= 365:
+        note += f" وهي قراءات قصيرة الأجل، فأثرها على {hz['label']} أضعف."
     return _j(
         f'<div class="rr rr-card sc-card" style="--c:{color}"><div class="sc-title"><h3>السيناريو {escape(s["name"])}</h3>'
         f'<b>{_n(_pct(s["p"] * 100))}</b></div>',
-        f'<p class="cap" style="margin:4px 0 0">{escape(_range_label(s["key"]))} بعد 90 يوماً · {_n(n_paths)} مسار</p>',
+        f'<p class="cap" style="margin:4px 0 0">{escape(s["label"])} {escape(hz["after"])} · {_n(n_paths)} مسار</p>',
         facts,
         '<div class="sc-cols">',
         f'<div><h4>ما يدعمه الآن</h4>{"<ul>" + li(sup) + "</ul>" if sup else "لا مؤشر متابعة يميل إليه الآن."}</div>',
         f'<div><h4>ما يبطله</h4>{"<ul>" + li(inv) + "</ul>" if inv else escape(inv_text or "لا مؤشر متابعة يعاكسه الآن.")}</div>',
-        '</div><p class="rc-note">مؤشرات المتابعة لا تدخل في الاحتمال؛ تُعرض لتعرف ما الذي يقوّي السيناريو أو يضعفه.</p></div>')
+        f'</div><p class="rc-note">{escape(note)}</p></div>')
 
 
-def levels_card(p: dict) -> str:
+def levels_card(p: dict, sc: dict) -> str:
+    hz = sc["hz"]
+    long = sc["horizon"] >= 365
     rows = []
     for lv in p["levels"]:
         if lv["already"]:
             touch = "السعر " + ("تحته" if lv["below"] else "فوقه") + " الآن"
         else:
             touch = _pct(lv["p_touch"] * 100)
-        end = _pct(lv["p_end"] * 100)
         word = "تحته" if lv["below"] else "فوقه"
+        first = ""
+        if long:
+            first = (f'<td>{_n(_month(lv["first"])) if lv["first"] else "—"}'
+                     '<small class="sc-only-m">أول وصول (وسيط المسارات التي تصل)</small></td>')
         rows.append(
             f'<tr><td><b>{escape(lv["name"])}</b></td><td>{_n(_usd(lv["price"]))}<small>{_n(_pct(lv["dist_pct"], True))} من الآن</small></td>'
-            f'<td>{_n(touch)}<small>{"اليوم" if lv["already"] else "يلمسه خلال 90 يوماً"}</small></td>'
-            f'<td>{_n(end)}<small>إغلاق {word} في اليوم 90</small></td></tr>')
+            f'<td>{_n(touch)}<small>{"اليوم" if lv["already"] else "يلمسه " + escape(hz["within"])}</small></td>{first}'
+            f'<td>{_n(_pct(lv["p_end"] * 100))}<small>إغلاق {word} {escape(hz["after"])}</small></td></tr>')
+    head = (f'<th>المستوى</th><th>السعر</th><th>يلمسه {escape(hz["within"])}</th>'
+            + ('<th>أول وصول (وسيط)</th>' if long else "") + f'<th>{escape(hz["after"])}</th>')
     return _j(
-        '<div class="rr rr-card"><h3>احتمال الوصول إلى مستويات دستورك خلال 90 يوماً</h3>',
-        '<p class="cap">على الإغلاقات اليومية لكل مسار، وبمستويات اليوم. الشرط ب يحتاج إغلاقاً عند حده أو تحته؛ '
-        'وموت الفرضية يحتاج 6 أشهر تحت خطها مع شرطين آخرين، فاللمس وحده لا يكفي.</p>',
-        '<div class="rr-tablewrap"><table class="rr-table"><thead><tr><th>المستوى</th><th>السعر</th>'
-        '<th>يلمسه خلال 90 يوماً</th><th>في النهاية</th></tr></thead><tbody>',
+        f'<div class="rr rr-card"><h3>احتمال الوصول إلى مستويات دستورك {escape(hz["within"])}</h3>',
+        '<p class="cap">على الإغلاقات اليومية لكل مسار، وبمستويات اليوم (السعر المحقق والمتوسطات تتحرك مع الوقت). الشرط ب يحتاج '
+        'إغلاقاً عند حده أو تحته؛ وموت الفرضية يحتاج 6 أشهر تحت خطها مع شرطين آخرين، فاللمس وحده لا يكفي. '
+        'مستويات سلم الخروج تظهر إذا أدخلت متوسط تكلفة BTC في «محفظتي».</p>',
+        f'<div class="rr-tablewrap"><table class="rr-table"><thead><tr>{head}</tr></thead><tbody>',
         "".join(rows), "</tbody></table></div></div>")
 
 
 def analogs_card(sc: dict) -> str:
-    st, an = sc["state"], sc["analog_state"]
-    comp = (
+    st, an, hz = sc["state"], sc["analog_state"], sc["hz"]
+    comp = [
         ("MVRV", f'{st["mvrv"]:.2f}', f'{an["mvrv"]:.2f}'),
         ("السعر مقابل متوسط 200 يوم", _pct(st["trend_pct"], True), _pct(an["trend_pct"], True)),
         ("التقلب السنوي (30 يوماً)", _pct(st["vol_pct"]), _pct(an["vol_pct"])),
-    )
+    ]
+    if hz.get("cycle"):
+        comp.append(("الموقع من دورة التنصيف (4 سنوات)", _pct(st["phase"] * 100), _pct(an["phase"] * 100)))
     crow = "".join(f'<tr><td>{escape(a)}</td><td><b>{_n(b)}</b><small class="sc-only-m">اليوم</small></td>'
                    f'<td>{_n(c)}<small class="sc-only-m">الحالات المشابهة</small></td></tr>' for a, b, c in comp)
+    lo_b, hi_b = hz["edges"]
     eps = []
     for e in sc["episodes"][:6]:
         span = e["start"] if e["start"] == e["end"] else f'{e["start"]} → {e["end"]}'
-        r = e["r90_median"] * 100
-        color = "var(--go)" if r >= 15 else "var(--stop)" if r <= -15 else "var(--steady)"
+        r = e["ret_median"]
+        color = "var(--go)" if r >= hi_b else "var(--stop)" if r <= lo_b else "var(--steady)"
         eps.append(f'<tr><td>{_n(span)}<small>{_n(e["count"])} يوم</small></td>'
                    f'<td><div class="sc-bar" style="--c:var(--steady)"><i style="width:{min(100, e["weight"] * 100):.0f}%"></i></div>'
                    f'<small>{_n(_pct(e["weight"] * 100))}</small></td>'
-                   f'<td style="color:{color}"><b>{_n(_pct(r, True))}</b><small class="sc-only-m">بعد 90 يوماً</small></td></tr>')
+                   f'<td style="color:{color}"><b>{_n(_pct(r * 100, True))}</b><small class="sc-only-m">{escape(hz["after"])}</small></td></tr>')
     return _j(
         '<div class="rr rr-card"><h3>على ماذا تستند الاحتمالات</h3>',
         f'<p class="cap">أقرب {sc["k"]} يوماً في التاريخ إلى حالة السوق اليوم، من {sc["n_candidates"]:,} يوم منذ 2012 '
-        'اكتملت أيامها التسعون التالية. الأقرب يأخذ وزناً أكبر.</p>',
+        f'اكتملت فترتها التالية ({escape(hz["label"])}). الأقرب يأخذ وزناً أكبر.</p>',
         '<div class="rr-tablewrap"><table class="rr-table"><thead><tr><th>المقياس</th><th>اليوم</th><th>متوسط الحالات المشابهة</th>'
         f'</tr></thead><tbody>{crow}</tbody></table></div>',
-        '<h4>أهم الفترات المشابهة وما حدث بعدها بـ90 يوماً</h4>',
-        '<div class="rr-tablewrap"><table class="rr-table"><thead><tr><th>الفترة</th><th>الوزن</th><th>بعد 90 يوماً (الوسيط)</th>'
-        f'</tr></thead><tbody>{"".join(eps)}</tbody></table></div>',
-        f'<p class="rc-note">التقلب الفعلي في المسارات المحاكاة: {_n(_pct(sc["vol_used"]))} سنوياً. '
+        f'<h4>أهم الفترات المشابهة وما حدث بعدها {escape(hz["after"])}</h4>',
+        '<div class="rr-tablewrap"><table class="rr-table"><thead><tr><th>الفترة</th><th>الوزن</th>'
+        f'<th>{escape(hz["after"])} (الوسيط، بعد التعديل)</th></tr></thead><tbody>{"".join(eps)}</tbody></table></div>',
+        f'<p class="rc-note">تقلب البيتكوين لسنة كاملة اليوم {_n(_pct(st["vol1y_pct"]))}. {_scale_text(an["scale"])} '
         'الماضي يصف ما حدث في ظروف مشابهة، ولا يضمن أن يتكرر.</p></div>')
 
 
-def validation_card(v: dict | None) -> str:
+def _scale_text(k: float) -> str:
+    x = _n(format(k, ".2f"))
+    if k < 0.97:
+        return f"عوائد الحالات المشابهة صُغّرت بمعامل {x} في المتوسط لتناسبه، لأن تلك الفترات كانت أعنف."
+    if k > 1.03:
+        return f"عوائد الحالات المشابهة كُبّرت بمعامل {x} في المتوسط لتناسبه، لأن تلك الفترات كانت أهدأ."
+    return f"تقلب الحالات المشابهة قريب من تقلب اليوم، فبقي معامل التعديل {x} تقريباً."
+
+
+def validation_card(v: dict | None, sc: dict) -> str:
+    hz = sc["hz"]
     if not v:
         return _j('<div class="rr rr-card"><h3>دقة الطريقة تاريخياً</h3>',
-                  '<p class="cap">لا يكفي التاريخ المحمّل بعد لاختبار الطريقة.</p></div>')
+                  f'<p class="cap">لا يكفي التاريخ المحمّل لاختبار الطريقة على {escape(hz["label"])}.</p></div>')
     skill = v.get("skill")
     if skill is None:
         verdict = "لا يمكن الحكم."
@@ -6196,16 +6330,20 @@ def validation_card(v: dict | None) -> str:
     body = "".join(f'<tr><td>{escape(a)}</td><td><b>{_n(b)}</b><small class="sc-only-m">هذه الطريقة</small></td>'
                    f'<td>{_n(c)}<small class="sc-only-m">المثالي</small></td>'
                    f'<td>{_n(d)}<small class="sc-only-m">بلا شروط</small></td></tr>' for a, b, c, d in rows)
+    weak = ""
+    if v["independent"] <= 5:
+        weak = (f'<p class="sc-warn strong">الاختبارات متداخلة: كل نتيجة تغطي {escape(hz["label"])}، فلا يوجد إلا نحو '
+                f'{_n(v["independent"])} نتائج مستقلة فعلاً. هذا الاختبار ضعيف إحصائياً على هذا المدى، ولا يثبت دقة ولا ينفيها.</p>')
     return _j(
         '<div class="rr rr-card"><h3>دقة الطريقة تاريخياً</h3>',
-        f'<p class="cap">أُعيد تشغيل الطريقة نفسها كل 30 يوماً من {_n(v["from"])} إلى {_n(v["to"])} ({_n(v["n"])} اختباراً)، '
-        'بالبيانات المعروفة في ذلك اليوم فقط، ثم قورنت بما حدث بعد 90 يوماً.</p>',
+        f'<p class="cap">أُعيد تشغيل الطريقة نفسها من {_n(v["from"])} إلى {_n(v["to"])} ({_n(v["n"])} اختباراً)، '
+        f'بالبيانات المعروفة في ذلك اليوم فقط، ثم قورنت بما حدث {escape(hz["after"])}.</p>',
         '<div class="rr-tablewrap"><table class="rr-table"><thead><tr><th>المقياس</th><th>هذه الطريقة</th><th>المثالي</th>'
         f'<th>بلا شروط (كل الأيام)</th></tr></thead><tbody>{body}</tbody></table></div>',
-        f'<p class="rc-read">{escape(verdict)}</p></div>')
+        f'<p class="rc-read">{escape(verdict)}</p>', weak, '</div>')
 
 
-def signposts_card(posts: list[dict]) -> str:
+def signposts_card(posts: list[dict], sc: dict) -> str:
     counts = {k: sum(1 for x in posts if x["lean"] == k) for k in ("bear", "base", "bull")}
     rows = []
     for x in posts:
@@ -6215,30 +6353,37 @@ def signposts_card(posts: list[dict]) -> str:
             chip = f'<span class="sc-lean" style="--c:{COLORS[x["lean"]]}">{LEAN[x["lean"]]}</span>'
         rows.append(f'<tr><td><b>{escape(x["name"])}</b><small>{escape(x["rule"])}</small></td>'
                     f'<td>{_n(x["text"] or "—")}</td><td>{chip}</td></tr>')
+    extra = " وهي قراءات لأشهر قليلة، فأثرها على المدى الطويل أضعف." if sc["horizon"] >= 365 else ""
     return _j(
         '<div class="rr rr-card"><h3>مؤشرات المتابعة</h3>',
         f'<p class="cap">قراءات من تبويبات التطبيق الأخرى: {_n(counts["bear"])} تميل للهابط، {_n(counts["bull"])} للصاعد، '
-        f'{_n(counts["base"])} محايدة. لا تدخل في حساب الاحتمالات، فعلاقتها بالسعر خلال 90 يوماً غير ثابتة.</p>',
+        f'{_n(counts["base"])} محايدة. لا تدخل في حساب الاحتمالات، فعلاقتها بالسعر غير ثابتة.{escape(extra)}</p>',
         '<div class="rr-tablewrap"><table class="rr-table"><thead><tr><th>المؤشر</th><th>الآن</th><th>الميل</th></tr></thead>'
         f'<tbody>{"".join(rows)}</tbody></table></div></div>')
 
 
-def method() -> str:
-    items = (
-        "حالة السوق كل يوم منذ 2010 بثلاثة أرقام: MVRV، والسعر مقابل متوسط 200 يوم، والتقلب السنوي لآخر 30 يوماً. "
-        "كل رقم يُوحَّد بانحرافه عن متوسطه التاريخي.",
-        "الحالات المشابهة: أقرب 80 يوماً إلى اليوم منذ 2012، بينها 5 أيام على الأقل، وكل منها اكتملت أيامه التسعون التالية. "
+def method(sc: dict) -> str:
+    hz = sc["hz"]
+    items = [
+        "حالة السوق كل يوم منذ 2010: MVRV، والسعر مقابل متوسط 200 يوم، والتقلب السنوي لآخر 30 يوماً"
+        + ("، والموقع من دورة التنصيف (للسنة و3 سنوات)" if hz.get("cycle") else "")
+        + ". كل رقم يُوحَّد بانحرافه عن متوسطه التاريخي.",
+        f"الحالات المشابهة: أقرب 80 يوماً إلى اليوم منذ 2012، بينها 5 أيام على الأقل، وكل منها اكتملت فترته التالية ({hz['label']}). "
         "الأقرب يأخذ وزناً أكبر (نواة غاوسية).",
-        "المحاكاة: 20,000 مسار من 90 يوماً. كل مسار 9 قطع من 10 أيام، والقطعة رقم j هي الأيام العشرة رقم j بعد حالة مشابهة "
+        "تعديل التقلب: عوائد كل حالة مشابهة تُضرب في (تقلب سنة اليوم ÷ تقلب سنة يومها)، بين 0.4 و1.5، لأن حركة البيتكوين "
+        "صعوداً وهبوطاً صغرت مع كبر السوق.",
+        f"المحاكاة: {sc['paths']:,} مسار، كل مسار قطع من 10 أيام؛ القطعة رقم j هي الأيام العشرة رقم j بعد حالة مشابهة "
         "تُختار حسب وزنها. القطع تحفظ شكل الحركة الحقيقية، والخلط يعطي مسارات أكثر من الحالات.",
-        "السيناريوهات تُعرَّف بالنتيجة بعد 90 يوماً: هبوط 15% أو أكثر، أو بين −15% و+15%، أو صعود 15% أو أكثر. "
+        f"السيناريوهات تُعرَّف بالنتيجة {hz['after']}: {hz['bucket'][0]}، أو {hz['bucket'][1]}، أو {hz['bucket'][2]}. "
         "الاحتمال = نسبة المسارات.",
-        "التحقق: الطريقة نفسها كل 30 يوماً منذ 2014، بالبيانات المعروفة يومها فقط، مقارنةً بالنتيجة الفعلية وبالتوزيع بلا شروط.",
+        "التحقق: الطريقة نفسها منذ 2014، بالبيانات المعروفة يومها فقط، مقارنةً بالنتيجة الفعلية وبالتوزيع بلا شروط "
+        "(كل الأيام السابقة بالوزن نفسه وبالتعديل نفسه).",
         "البذرة العشوائية من تاريخ آخر بيانات يومية: الصورة ثابتة خلال اليوم وتتغير مع البيانات الجديدة. السعر اللحظي "
         "يحرّك نقطة البداية فقط.",
         "لا تدخل الأخبار ولا الماكرو في الاحتمالات؛ تظهر في «مؤشرات المتابعة» منفصلة.",
-    )
-    return '<div class="rr rr-card"><ol style="margin:0;padding-inline-start:20px;line-height:1.9;font-size:14px">' + "".join(f"<li>{escape(t)}</li>" for t in items) + "</ol></div>"
+    ]
+    return ('<div class="rr rr-card"><ol style="margin:0;padding-inline-start:20px;line-height:1.9;font-size:14px">'
+            + "".join(f"<li>{escape(t)}</li>" for t in items) + "</ol></div>")
 '''
 
 
@@ -6498,7 +6643,24 @@ def _band(fig, x, lo, hi, color, alpha, name):
                              name=name, hoverinfo="skip"))
 
 
-def scenario_fan_chart(sc: dict | None, p: dict | None) -> None:
+def _history_days(sc: dict) -> int:
+    return {90: 120, 365: 365, 1095: 730}.get(sc["horizon"], 120)
+
+
+def _halving_mark(fig, sc: dict, halving: str | None) -> None:
+    """The next halving, when it falls inside the horizon (a shape and a label: add_vline mislabels date axes)."""
+    if not halving or not sc["hz"].get("cycle"):
+        return
+    end = cycles.shift(sc["data_end"], sc["horizon"])
+    if not (sc["data_end"] < halving <= end):
+        return
+    fig.add_shape(type="line", x0=halving, x1=halving, yref="paper", y0=0, y1=1,
+                  line=dict(color="#F7931A", width=1, dash="dot"))
+    fig.add_annotation(x=halving, y=1, yref="paper", text="التنصيف القادم (تقديري)", showarrow=False,
+                       font=dict(size=11, color="#F7931A"), yanchor="bottom")
+
+
+def scenario_fan_chart(sc: dict | None, p: dict | None, halving: str | None = None) -> None:
     if not sc or not p:
         return
     import plotly.graph_objects as go
@@ -6506,18 +6668,19 @@ def scenario_fan_chart(sc: dict | None, p: dict | None) -> None:
     x = [sc["data_end"]] + p["days"]
     fan = {q: [p["spot"]] + v for q, v in p["fan"].items()}
     fig = go.Figure()
-    _scenario_base(fig, sc, p, 120)
+    _scenario_base(fig, sc, p, _history_days(sc))
+    _halving_mark(fig, sc, halving)
     _band(fig, x, fan[10], fan[90], "#4DA3FF", 0.14, "80% من المسارات")
     _band(fig, x, fan[25], fan[75], "#4DA3FF", 0.30, "50% من المسارات")
     fig.add_trace(go.Scatter(x=x, y=fan[50], name="الوسيط", mode="lines", line=dict(color="#4DA3FF", width=2.4),
                              hovertemplate="$%{y:,.0f}<extra>الوسيط</extra>"))
     fig.update_layout(**{**DARK, "legend": dict(orientation="h", x=1, xanchor="right", y=-0.12, yanchor="top")},
-                      height=430, title=_title("أين تقع الأسعار بعد 90 يوماً: كل المسارات"),
+                      height=430, title=_title(f"أين تقع الأسعار {sc['hz']['after']}: كل المسارات"),
                       xaxis=dict(gridcolor="#1F2B38"), yaxis=dict(type="log", gridcolor="#1F2B38", tickprefix="$", tickformat="~s"))
     show(fig)
 
 
-def scenario_chart(sc: dict | None, p: dict | None, key: str) -> None:
+def scenario_chart(sc: dict | None, p: dict | None, key: str, halving: str | None = None) -> None:
     if not sc or not p:
         return
     s = next((x for x in p["scen"] if x["key"] == key), None)
@@ -6529,7 +6692,8 @@ def scenario_chart(sc: dict | None, p: dict | None, key: str) -> None:
     x = [sc["data_end"]] + p["days"]
     band = {q: [p["spot"]] + v for q, v in s["band"].items()}
     fig = go.Figure()
-    _scenario_base(fig, sc, p, 90)
+    _scenario_base(fig, sc, p, _history_days(sc))
+    _halving_mark(fig, sc, halving)
     _band(fig, x, band[25], band[75], color, 0.22, "نصف مسارات السيناريو")
     fig.add_trace(go.Scatter(x=x, y=band[50], name="المسار الوسيط", mode="lines", line=dict(color=color, width=2.6),
                              hovertemplate="$%{y:,.0f}<extra></extra>"))
@@ -6544,20 +6708,23 @@ def _scenario_store() -> dict:
     return {}
 
 
-def run_scenarios(data: dict) -> dict | None:
-    """The engine runs once per new daily data point (about half a second); the live price only moves the start."""
+def run_scenarios(data: dict, horizon: int) -> dict | None:
+    """The engine runs once per new daily close and horizon (one to two seconds); the live price only moves the start."""
     long_rows = feed._payload(data, "btc_long")
     if not long_rows:
         return None
     key = (str(long_rows[-1][0]), len(long_rows))
     store_ = _scenario_store()
-    if key not in store_:
+    if store_.get("key") != key:
         store_.clear()
-        try:
-            store_[key] = scenarios.run(long_rows)
-        except Exception:  # noqa: BLE001 - a bad history leaves the tab with its explanation
-            store_[key] = None
-    return store_[key]
+        store_["key"] = key
+    if horizon not in store_:
+        with st.spinner("حساب السيناريوهات…"):
+            try:
+                store_[horizon] = scenarios.run(long_rows, horizon)
+            except Exception:  # noqa: BLE001 - a bad history leaves the tab with its explanation
+                store_[horizon] = None
+    return store_[horizon]
 
 
 def backtest_chart(bt: dict | None) -> None:
@@ -6915,26 +7082,33 @@ def dashboard() -> None:
         html(ui_bonds.bond_card(cyc["bonds"]))
         bond_chart(cyc["bonds"])
     with tabs[4]:
-        sc = run_scenarios(data)
+        horizon = st.radio("المدى", [1095, 365, 90], index=0, horizontal=True, key="scen_horizon",
+                           format_func=lambda h: scenarios.HORIZONS[h]["label"])
+        sc = run_scenarios(data, horizon)
         if sc is None:
             html(ui_scenarios.unavailable(
                 "تاريخ البيتكوين الطويل ما زال يُحمّل، ويظهر هذا التبويب تلقائياً خلال دقيقتين."
-                if feed._payload(data, "btc_long") is None else "لا يكفي التاريخ المتاح لبناء السيناريوهات."))
+                if feed._payload(data, "btc_long") is None else "لا يكفي التاريخ المتاح لبناء السيناريوهات على هذا المدى."))
         else:
-            scp = scenarios.at_price(sc, ctx.get("price"))
+            btc_h = next((h for h in res["holdings"] if h["key"] == "btc"), None) if portfolio else None
+            cost = btc_h.get("avg_cost") if btc_h else None
+            ladder = [(f"ladder{m}", f"سلم الخروج {m}x لمتوسط تكلفتك", cost * m, False) for m in v51.PLAN["ladder"]] if cost else []
+            scp = scenarios.at_price(sc, ctx.get("price"), ladder)
             posts = scenarios.signposts(res["feed"], stables, cyc["bonds"], cyc["liquidity"], ctx.get("price"),
                                         sc["anchors"].get("ma200"))
+            eta = ctx.get("next_halving_eta")
+            halving = eta.date().isoformat() if hasattr(eta, "date") else None
             html(ui_scenarios.intro_card(scp, sc))
-            scenario_fan_chart(sc, scp)
+            scenario_fan_chart(sc, scp, halving)
             for item in scp["scen"]:
-                html(ui_scenarios.scenario_card(item, posts))
-                scenario_chart(sc, scp, item["key"])
-            html(ui_scenarios.levels_card(scp))
-            html(ui_scenarios.signposts_card(posts))
+                html(ui_scenarios.scenario_card(item, posts, sc))
+                scenario_chart(sc, scp, item["key"], halving)
+            html(ui_scenarios.levels_card(scp, sc))
+            html(ui_scenarios.signposts_card(posts, sc))
             html(ui_scenarios.analogs_card(sc))
-            html(ui_scenarios.validation_card(sc["validation"]))
+            html(ui_scenarios.validation_card(sc["validation"], sc))
             with st.expander("كيف تُحسب السيناريوهات"):
-                html(ui_scenarios.method())
+                html(ui_scenarios.method(sc))
     with tabs[5]:
         html(ui_lab.lab_intro())
         if lab_out:
