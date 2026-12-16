@@ -160,6 +160,95 @@ def secret(name: str) -> str | None:
     """Optional API keys come from the environment (app.py copies Streamlit secrets in)."""
     value = os.environ.get(name, "").strip()
     return value or None
+
+
+# ------------------------------------------------------------------ the reader's clock (Norway)
+LOCAL_TZ = "Europe/Oslo"
+LOCAL_LABEL = "بتوقيت النرويج"
+AR_MONTHS = ("يناير", "فبراير", "مارس", "أبريل", "مايو", "يونيو", "يوليو", "أغسطس", "سبتمبر", "أكتوبر", "نوفمبر", "ديسمبر")
+
+
+def _eu_offset_hours(dt_utc) -> int:
+    """Central European time without a tz database: +2 from the last Sunday of March 01:00 UTC
+    to the last Sunday of October 01:00 UTC, +1 otherwise."""
+    from datetime import datetime, timedelta, timezone
+
+    def last_sunday(year, month):                # month is 3 or 10: the last day of the month, back to Sunday
+        d = datetime(year, month + 1, 1, 1, tzinfo=timezone.utc) - timedelta(days=1)
+        return d - timedelta(days=(d.weekday() + 1) % 7)
+
+    y = dt_utc.year
+    return 2 if last_sunday(y, 3) <= dt_utc < last_sunday(y, 10) else 1
+
+
+def to_local(dt):
+    """A UTC datetime (or ISO text) on the reader's clock."""
+    from datetime import datetime, timedelta, timezone
+
+    if dt is None:
+        return None
+    if isinstance(dt, str):
+        try:
+            dt = datetime.fromisoformat(dt.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    try:
+        from zoneinfo import ZoneInfo
+
+        return dt.astimezone(ZoneInfo(LOCAL_TZ))
+    except Exception:  # noqa: BLE001 - no tz database: the EU rule gives the same answer for Norway
+        utc = dt.astimezone(timezone.utc)
+        return utc.astimezone(timezone(timedelta(hours=_eu_offset_hours(utc))))
+
+
+def ar_date(d) -> str:
+    """16 ديسمبر 2026 (a date, datetime or YYYY-MM-DD text)."""
+    from datetime import date
+
+    if d is None or d == "":
+        return "—"
+    if isinstance(d, str):
+        try:
+            d = date.fromisoformat(d[:10])
+        except ValueError:
+            return d
+    return f"{d.day} {AR_MONTHS[d.month - 1]} {d.year}"
+
+
+def local_stamp(dt, with_date: bool = True, seconds: bool = False) -> str:
+    """'16 ديسمبر 2026 · 13:00' on the reader's clock; '—' when unknown."""
+    loc = to_local(dt)
+    if loc is None:
+        return "—"
+    clock = loc.strftime("%H:%M:%S" if seconds else "%H:%M")
+    return f"{ar_date(loc.date())} · {clock}" if with_date else clock
+
+
+def ago_ar(dt, now) -> str:
+    """'منذ 25 دقيقة' / 'منذ 3 ساعات' / 'منذ يومين'."""
+    from datetime import datetime, timezone
+
+    if isinstance(dt, str):
+        try:
+            dt = datetime.fromisoformat(dt.replace("Z", "+00:00"))
+        except ValueError:
+            return ""
+    if dt is None:
+        return ""
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    mins = max(0, int((now - dt).total_seconds() // 60))
+    if mins < 1:
+        return "الآن"
+    if mins < 60:
+        return "منذ دقيقة" if mins == 1 else "منذ دقيقتين" if mins == 2 else f"منذ {mins} دقيقة" if mins > 10 else f"منذ {mins} دقائق"
+    hours = mins // 60
+    if hours < 24:
+        return "منذ ساعة" if hours == 1 else "منذ ساعتين" if hours == 2 else f"منذ {hours} ساعة" if hours > 10 else f"منذ {hours} ساعات"
+    days = hours // 24
+    return "منذ يوم" if days == 1 else "منذ يومين" if days == 2 else f"منذ {days} يوماً" if days > 10 else f"منذ {days} أيام"
 '''
 
 # ======================================================================
@@ -768,11 +857,17 @@ def parse_frankfurter(data: dict) -> list[list]:
 PORTFOLIO_COINS = ("bitcoin", "ethereum", "chainlink", "solana", "tether", "usd-coin", "pax-gold")
 
 
+# Tokens the new-opportunities tab shows (set by the app when it draws the tab): their live prices ride the same
+# price-bar call, so they cost no extra request.
+EXTRA_IDS: list[str] = []
+
+
 def coingecko_markets(ids=PORTFOLIO_COINS) -> dict:
+    ids = tuple(ids) + tuple(i for i in EXTRA_IDS[:40] if i not in ids)
     data = get_json(
         "https://api.coingecko.com/api/v3/coins/markets",
-        params={"vs_currency": "usd", "ids": ",".join(ids), "price_change_percentage": "24h,7d",
-                "sparkline": "true"},
+        params={"vs_currency": "usd", "ids": ",".join(ids), "price_change_percentage": "24h,7d,30d,1y",
+                "sparkline": "true", "per_page": 250},
         headers=_coingecko_headers(),
     )
     return parse_coingecko_markets(data)
@@ -787,6 +882,8 @@ def parse_coingecko_markets(data: list) -> dict:
             spark = ((row.get("sparkline_in_7d") or {}).get("price") or [])[::3]
             out[row["id"]] = {"price": price, "change_24h": _float(row.get("price_change_percentage_24h")),
                               "change_7d": _float(row.get("price_change_percentage_7d_in_currency")),
+                              "change_30d": _float(row.get("price_change_percentage_30d_in_currency")),
+                              "change_1y": _float(row.get("price_change_percentage_1y_in_currency")),
                               "high_24h": _float(row.get("high_24h")), "low_24h": _float(row.get("low_24h")),
                               "mcap": _float(row.get("market_cap")),
                               "spark": [round(v, 6) for v in spark if v is not None], "as_of": now,
@@ -1571,17 +1668,27 @@ def market_gates(m: dict) -> str | None:
     return None
 
 
+def _pc(c: dict, key: str) -> float | None:
+    v = _f(c.get(f"price_change_percentage_{key}_in_currency"))
+    if v is None and key == "24h":
+        v = _f(c.get("price_change_percentage_24h"))
+    return None if v is None else v / 100
+
+
 def market_row(c: dict) -> dict:
+    ath = _f(c.get("ath_change_percentage"))
     return {"price": _f(c.get("current_price")), "mc": _f(c.get("market_cap")) or None,
             "fdv": _f(c.get("fully_diluted_valuation")) or None, "volume": _f(c.get("total_volume")),
             "circulating": _f(c.get("circulating_supply")), "total_supply": _f(c.get("total_supply")),
-            "ath_chg": _f(c.get("ath_change_percentage")), "symbol": (c.get("symbol") or "").upper(),
-            "cg_name": c.get("name")}
+            "ath_chg": None if ath is None else ath / 100, "ath": _f(c.get("ath")), "ath_date": (c.get("ath_date") or "")[:10] or None,
+            "chg_24h": _pc(c, "24h"), "chg_7d": _pc(c, "7d"), "chg_30d": _pc(c, "30d"), "chg_1y": _pc(c, "1y"),
+            "price_at": c.get("last_updated"), "symbol": (c.get("symbol") or "").upper(), "cg_name": c.get("name")}
 
 
 def history_profile(chart: dict | None) -> dict:
     """Price over 90 days, distance from the 200-day average and measured dilution from a CoinGecko chart."""
-    out = {"price_chg_90": None, "vs_ma200": None, "dilution": None, "supply_days": None}
+    out = {"price_chg_90": None, "vs_ma200": None, "vs_ma50": None, "ma50_vs_ma200": None, "dilution": None,
+           "supply_days": None, "hist_chg_30": None, "hist_chg_365": None, "px": None, "px_from": None}
     if not isinstance(chart, dict):
         return out
     prices = [(int(t), float(v)) for t, v in (chart.get("prices") or []) if v and float(v) > 0]
@@ -1592,8 +1699,23 @@ def history_profile(chart: dict | None) -> dict:
     days = sorted(by_day)
     pv = [by_day[d] for d in days]
     out["price_chg_90"] = pv[-1] / pv[-91] - 1
+    out["hist_chg_30"] = pv[-1] / pv[-31] - 1
+    if len(pv) >= 360:
+        out["hist_chg_365"] = pv[-1] / pv[0] - 1
+    ma50 = sum(pv[-50:]) / 50
+    out["vs_ma50"] = pv[-1] / ma50 - 1
     if len(pv) >= 200:
-        out["vs_ma200"] = pv[-1] / (sum(pv[-200:]) / 200) - 1
+        ma200 = sum(pv[-200:]) / 200
+        out["vs_ma200"] = pv[-1] / ma200 - 1
+        out["ma50_vs_ma200"] = ma50 / ma200 - 1
+    # one close per calendar day, oldest first, for the chart and the price on the day cooling began
+    first = days[0]
+    filled, last = [], pv[0]
+    for d in range(first, days[-1] + 1):
+        last = by_day.get(d, last)
+        filled.append(float(f"{last:.6g}"))
+    out["px"] = filled
+    out["px_from"] = datetime.fromtimestamp(first * 86_400, UTC).date().isoformat()
     supply = [(d, caps[d] / by_day[d]) for d in days if d in caps]
     if len(supply) >= 91:
         span = min(180, supply[-1][0] - supply[0][0])
@@ -1848,7 +1970,9 @@ def screen(fetch: dict, now: datetime | None = None, cg_key: bool = True) -> dic
     keep = ("key", "name", "symbol", "gecko", "category", "slug", "rev30", "fees30", "hr30", "tvl", "tvl_change_30",
             "audited", "listed", "first", "age_days", "inflection", "rev_chg_90", "months_ok", "top_month_share",
             "price", "mc", "fdv", "volume", "vol_mc", "circulating", "total_supply", "ath_chg", "pf", "hr_yield",
-            "price_chg_90", "vs_ma200", "dilution", "supply_days", "net_yield", "compression", "kraken", "coinbase",
+            "price_chg_90", "vs_ma200", "vs_ma50", "ma50_vs_ma200", "hist_chg_30", "hist_chg_365", "px", "px_from",
+            "chg_24h", "chg_7d", "chg_30d", "chg_1y", "ath", "ath_date", "price_at",
+            "dilution", "supply_days", "net_yield", "compression", "kraken", "coinbase",
             "score", "parts", "verdict", "verdict_text", "kills", "bear", "missing", "fresh", "rank", "watch_reason",
             "reject", "reason")
 
@@ -1892,7 +2016,8 @@ def live_fetchers() -> dict:
         out = []
         for i in range(0, len(ids), 250):
             out += http.get_json(f"{CG}/coins/markets", params={"vs_currency": "usd", "ids": ",".join(ids[i:i + 250]),
-                                                                "per_page": 250, "page": 1},
+                                                                "per_page": 250, "page": 1,
+                                                                "price_change_percentage": "24h,7d,30d,1y"},
                                  headers=_cg_headers(), timeout=(6, 30))
         return out
 
@@ -1932,28 +2057,109 @@ def screen_live() -> dict:
 
 
 # ------------------------------------------------------------------ cooling list kept in the portfolio link
-def parse_watch(text: str | None) -> dict[str, str]:
+def parse_watch(text: str | None) -> dict[str, dict]:
+    """"gecko_id:YYYY-MM-DD@price;..." → {gecko_id: {"start": day, "price": price or None}} (the price is optional)."""
     out = {}
     for part in str(text or "").split(";"):
-        if ":" in part:
-            k, d = part.split(":", 1)
-            k, d = k.strip(), d.strip()
-            try:
-                date.fromisoformat(d)
-            except ValueError:
-                continue
-            if k:
-                out[k] = d
+        if ":" not in part:
+            continue
+        k, rest = part.split(":", 1)
+        d, _, px = rest.partition("@")
+        k, d = k.strip(), d.strip()
+        try:
+            date.fromisoformat(d)
+        except ValueError:
+            continue
+        if k:
+            out[k] = {"start": d, "price": _f(px) if px else None}
     return out
 
 
-def format_watch(items: dict[str, str], limit: int = 8) -> str:
-    return ";".join(f"{k}:{d}" for k, d in sorted(items.items(), key=lambda kv: kv[1])[:limit])
+def format_watch(items: dict[str, dict], limit: int = 8) -> str:
+    rows = sorted(items.items(), key=lambda kv: kv[1]["start"])[:limit]
+    return ";".join(f"{k}:{v['start']}" + (f"@{v['price']:.6g}" if v.get("price") else "") for k, v in rows)
 
 
 def cooling(start: str, today: date) -> dict:
     days = (today - date.fromisoformat(start)).days
     return {"start": start, "day": max(0, days), "done": days >= 30, "ends": (date.fromisoformat(start) + timedelta(days=30)).isoformat()}
+
+
+
+# ------------------------------------------------------------------ price, trend and profit or loss for the cards
+def with_live(t: dict, live: dict | None, live_at=None) -> dict:
+    """The token with the price bar's latest CoinGecko price when there is one (it refreshes every 30 seconds)."""
+    out = dict(t)
+    out["price_live"] = False
+    out["price_time"] = t.get("price_at")
+    if live and live.get("price"):
+        out["price"] = live["price"]
+        for k, src in (("chg_24h", "change_24h"), ("chg_7d", "change_7d"), ("chg_30d", "change_30d"), ("chg_1y", "change_1y")):
+            if live.get(src) is not None:
+                out[k] = live[src] / 100
+        out["price_live"] = True
+        out["price_time"] = live_at or live.get("as_of")
+    return out
+
+
+def price_on(t: dict, day: str | None) -> float | None:
+    """The daily close on `day` from the stored year of history."""
+    if not day or not t.get("px") or not t.get("px_from"):
+        return None
+    try:
+        i = (date.fromisoformat(day[:10]) - date.fromisoformat(t["px_from"])).days
+    except ValueError:
+        return None
+    return t["px"][i] if 0 <= i < len(t["px"]) else None
+
+
+def _ago(t: dict, days: int) -> float | None:
+    px = t.get("px") or []
+    return px[-1 - days] if len(px) > days else None
+
+
+def trend(t: dict) -> dict:
+    """Up when the price is above its 50- and 200-day averages and the 50 is above the 200; down when all
+    three are the other way round; otherwise sideways. Without a price history, the 30-day change decides."""
+    p50, p200, cross = t.get("vs_ma50"), t.get("vs_ma200"), t.get("ma50_vs_ma200")
+    if p50 is not None and p200 is not None and cross is not None:
+        if p50 > 0 and p200 > 0 and cross > 0:
+            return {"key": "up", "label": "صاعد", "why": "السعر فوق متوسط 50 يوماً و200 يوم، والمتوسط القصير فوق الطويل."}
+        if p50 < 0 and p200 < 0 and cross < 0:
+            return {"key": "down", "label": "هابط", "why": "السعر تحت متوسط 50 يوماً و200 يوم، والمتوسط القصير تحت الطويل."}
+        side = "فوق" if p200 > 0 else "تحت"
+        return {"key": "side", "label": "متذبذب", "why": f"إشارات مختلطة: السعر {side} متوسط 200 يوم لكن المتوسطات لم تصطف."}
+    c30 = t.get("chg_30d") if t.get("chg_30d") is not None else t.get("hist_chg_30")
+    if c30 is None:
+        return {"key": None, "label": "غير متحقق", "why": "لا تاريخ سعر كافٍ."}
+    if c30 > 0.05:
+        return {"key": "up", "label": "صاعد", "why": "صعد أكثر من 5% في 30 يوماً (لا تاريخ متوسطات)."}
+    if c30 < -0.05:
+        return {"key": "down", "label": "هابط", "why": "هبط أكثر من 5% في 30 يوماً (لا تاريخ متوسطات)."}
+    return {"key": "side", "label": "متذبذب", "why": "تغير أقل من 5% في 30 يوماً."}
+
+
+def pnl(t: dict, cool: dict | None = None) -> list[dict]:
+    """Profit or loss today for someone who bought 1 month, 3 months or 1 year ago, and since your cooling began."""
+    price = t.get("price")
+    rows = []
+    if cool and price:
+        start_px = cool.get("price") or price_on(t, cool.get("start"))
+        rows.append({"label": "منذ بدء تبريدك", "day": cool.get("start"),
+                     "value": price / start_px - 1 if start_px else None, "mine": True})
+    for label, days, key in (("قبل شهر", 30, "chg_30d"), ("قبل 3 أشهر", 90, None), ("قبل سنة", 365, "chg_1y")):
+        then = _ago(t, days)
+        if then and price:
+            value = price / then - 1
+        elif key and t.get(key) is not None:
+            value = t[key]
+        elif days == 90 and t.get("price_chg_90") is not None:
+            value = t["price_chg_90"]
+        else:
+            value = None
+        rows.append({"label": label, "value": value})
+    rows.append({"label": "من القمة التاريخية", "value": t.get("ath_chg"), "day": t.get("ath_date"), "ath": True})
+    return rows
 '''
 
 # ======================================================================
@@ -2652,7 +2858,8 @@ import math
 from datetime import datetime, timezone
 from html import escape
 
-from .config import CYCLE_AVG, REFRESH_SECONDS, THRESHOLDS, VALUATION_RULES, WEATHER_RULES, WEIGHTS
+from .config import (CYCLE_AVG, LOCAL_LABEL, REFRESH_SECONDS, THRESHOLDS, VALUATION_RULES, WEATHER_RULES, WEIGHTS, ar_date,
+                     local_stamp, to_local)
 
 UTC = timezone.utc
 V_AR = {"cheap": "رخيص", "fair": "عادل", "expensive": "غالٍ"}
@@ -2792,7 +2999,7 @@ def header(data: dict, now: datetime) -> str:
     return _join(
         '<div class="rr rr-health" style="text-align:right">',
         f'المصادر: <b>{counts["live"]}</b> مباشر · <b>{counts["cached"]}</b> مخزّن · <b>{counts["unavailable"]}</b> غير متاح<br>',
-        f'البيانات تتحدث تلقائياً كل {_minutes_ar(REFRESH_SECONDS)} · آخر فحص <span class="num">{now.strftime("%H:%M")} UTC</span></div>',
+        f'البيانات تتحدث تلقائياً كل {_minutes_ar(REFRESH_SECONDS)} · آخر فحص <span class="num">{local_stamp(now, with_date=False)}</span> {LOCAL_LABEL} · {ar_date(to_local(now).date())}</div>',
     )
 
 
@@ -3798,6 +4005,8 @@ from __future__ import annotations
 import re
 from html import escape
 
+from .config import LOCAL_LABEL, local_stamp
+
 CSS = """<style>
 :root{--bg:#05080C;--panel:#0C121A;--panel2:#111A24;--line:#1C2836;--ink:#EEF3F8;--muted:#93A3B5;
 --accent:#F7931A;--accent2:#FFC15E;--go:#22D3A0;--steady:#5AA9FF;--warn:#FFB020;--stop:#FF5D6C}
@@ -4036,12 +4245,12 @@ def ticker(prices: dict, fetched=None) -> str:
             f'<div class="px">{_price(c.get("price"))}</div>{_spark(c.get("spark"), trend_up)}{rng}</div>')
     when, source = "", ""
     if fetched is not None and getattr(fetched, "fetched_at", None):
-        when = fetched.fetched_at.strftime("%H:%M:%S UTC")
+        when = f"{_n(local_stamp(fetched.fetched_at, with_date=False, seconds=True))} {LOCAL_LABEL}"
         source = fetched.source
     basis_ar = ("التغير خلال 24 ساعة، والخط لآخر 7 أيام" if basis == "24h" else "التغير منذ منتصف الليل UTC") + \
         "، والذهب للأونصة عبر PAXG"
     note = (f'<div class="rr-tick-note"><span class="rr-live">أسعار مباشرة · تتحدث كل 30 ثانية</span>'
-            f'<span>{escape(basis_ar)} · {escape(source)} {_n(when)}</span></div>')
+            f'<span>{escape(basis_ar)} · {escape(source)} {when}</span></div>')
     return '<div class="rr"><div class="rr-tick">' + "".join(cards) + "</div>" + note + "</div>"
 
 
@@ -7080,60 +7289,132 @@ def method(sc: dict) -> str:
 # ======================================================================
 # radar/ui_opps.py
 # ======================================================================
-_SOURCES['ui_opps'] = r'''"""HTML for the new-opportunities tab (radar/opps.py does the screen). Research only: no buy button."""
+_SOURCES['ui_opps'] = r'''"""HTML for the new-opportunities tab (radar/opps.py does the screen). Research only: no buy button.
+
+Layout: a header with the scan's state, a ranking board (price, 24h move, trend, one-year result, score), then one
+detail card per token (opened from the board's list): price and trend, profit or loss, fundamentals, valuation,
+liquidity, the score's parts, the case for and against, the four kill switches and cooling.
+Times are on the reader's clock (Norway) and dates are written out in Arabic, so nothing is mirrored.
+"""
 from __future__ import annotations
 
 import re
-from datetime import date
+from datetime import date, datetime, timedelta
 from html import escape
 
 from . import opps
+from .config import LOCAL_LABEL, ago_ar, ar_date, local_stamp
 
-_NUMS = re.compile(r"(?<![\w.$-])([+\-−]?\$?\d[\d,]*(?:\.\d+)?(?:%|x|M|B|K|T)?)(?![\w.])")
+_NUMS = re.compile(r"(?<![\w.$:-])(\d{4}-\d{2}-\d{2}|\d{1,2}:\d{2}(?::\d{2})?|[+\-−]?\$?\d[\d,]*(?:\.\d+)?(?:%|x|M|B|K|T)?)(?![\w.:])")
 
 CSS = """<style>
-.op-ban{margin:12px 0 0;padding:12px 14px;border-radius:14px;border:1px solid color-mix(in srgb,var(--warn) 55%,var(--line));
-background:color-mix(in srgb,var(--warn) 9%,var(--panel2));font-size:14px;line-height:1.75}
-.op-ban b{color:var(--warn)}
-.op-sum{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:8px;margin-top:12px}
-.op-sum div{background:var(--panel2);border:1px solid var(--line);border-radius:12px;padding:9px 10px}
-.op-sum>div>span{display:block;color:var(--muted);font-size:12px}.op-sum b{font-size:18px}
-.op-tok{border-top:4px solid var(--c)}
+.op-hero .op-top{display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap}
+.op-hero h3{font-size:21px}
+.op-pill{display:inline-flex;align-items:center;gap:6px;border-radius:999px;padding:4px 12px;font-size:12.5px;font-weight:700;white-space:nowrap;
+color:var(--warn);background:color-mix(in srgb,var(--warn) 14%,transparent);border:1px solid color-mix(in srgb,var(--warn) 40%,transparent)}
+.op-status{display:flex;flex-wrap:wrap;gap:6px 16px;margin-top:10px;font-size:13px;color:var(--muted)}
+.op-status b{color:var(--ink);font-weight:600}
+.op-sum{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:8px;margin-top:14px}
+.op-sum>div{background:var(--panel2);border:1px solid var(--line);border-radius:12px;padding:10px 12px}
+.op-sum>div>span{display:block;color:var(--muted);font-size:12px}.op-sum b{font-size:20px}
+.op-rule{margin-top:12px;padding:10px 14px;border-radius:12px;border-inline-start:3px solid var(--warn);background:var(--panel2);font-size:13.5px;line-height:1.75}
+.op-rule b{color:var(--warn)}
+.op-ban{margin:10px 0 0;padding:10px 14px;border-radius:12px;border:1px solid color-mix(in srgb,var(--warn) 45%,var(--line));
+background:color-mix(in srgb,var(--warn) 8%,var(--panel2));font-size:13.5px;line-height:1.75}
+/* ranking board */
+.op-board{display:grid;gap:0;margin-top:8px}
+.op-row{display:grid;grid-template-columns:34px minmax(0,1.7fr) minmax(0,1fr) minmax(0,.8fr) minmax(0,.9fr) minmax(0,.8fr) minmax(0,.75fr);
+gap:6px 10px;align-items:center;padding:11px 4px;border-bottom:1px solid #16202B;font-size:14px}
+.op-row:last-child{border-bottom:0}
+.op-row.op-th{color:var(--muted);font-size:12px;padding-top:4px;padding-bottom:8px}
+.op-row .m{display:contents}
+.op-row .r{display:inline-grid;place-items:center;width:28px;height:28px;border-radius:9px;background:var(--panel2);border:1px solid var(--line);font-weight:700;font-size:13px}
+.op-row .n b{display:block;font-size:15px;line-height:1.3}.op-row .n small{color:var(--muted);font-size:12px}
+.op-row .p{font-weight:700;direction:ltr;text-align:right}
+.op-row .s{text-align:center}.op-row .s b{display:block;font-size:18px;line-height:1;color:var(--c)}
+.op-row .s i{display:block;height:4px;margin-top:5px;border-radius:999px;background:var(--panel2);overflow:hidden}
+.op-row .s i em{display:block;height:100%;background:var(--c)}
+.op-ml{display:none;color:var(--muted);font-size:11px;margin-inline-end:4px}
+.op-chg{display:inline-flex;align-items:center;gap:3px;font-weight:700;direction:ltr;white-space:nowrap}
+.op-chg.up{color:var(--go)}.op-chg.dn{color:var(--stop)}.op-chg.na{color:var(--muted);font-weight:500}
+.op-tr{display:inline-flex;align-items:center;gap:4px;border-radius:999px;padding:2px 9px;font-size:12px;font-weight:700;white-space:nowrap;
+color:var(--t);background:color-mix(in srgb,var(--t) 16%,transparent)}
+/* detail card */
+.op-tok{border-top:4px solid var(--c);margin-top:4px}
 .op-head{display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap}
 .op-head h3{margin:0;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .op-rank{display:inline-grid;place-items:center;min-width:30px;height:30px;border-radius:10px;background:var(--panel2);border:1px solid var(--line);font-size:15px}
 .op-sym{color:var(--muted);font-size:14px;font-weight:600;direction:ltr}
-.op-score{text-align:center}.op-score b{display:block;font-size:30px;line-height:1;color:var(--c)}.op-score small{color:var(--muted);font-size:12px}
+.op-score{text-align:center;min-width:84px;padding:8px 10px;border-radius:12px;background:var(--panel2);border:1px solid var(--line)}
+.op-score b{display:block;font-size:28px;line-height:1;color:var(--c)}.op-score small{color:var(--muted);font-size:11.5px}
 .op-tags{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
 .op-tag{display:inline-block;border-radius:999px;padding:2px 10px;font-size:12px;font-weight:700;color:var(--t);
 background:color-mix(in srgb,var(--t) 18%,transparent);white-space:nowrap}
-.op-facts{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin-top:12px}
-.op-facts div{background:var(--panel2);border:1px solid var(--line);border-radius:12px;padding:8px 10px;min-width:0}
+.op-sec{margin-top:16px}
+.op-sec>h4{display:flex;justify-content:space-between;align-items:baseline;gap:8px;margin:0 0 8px;padding-bottom:6px;border-bottom:1px solid var(--line);
+font-size:13.5px;color:var(--ink);font-weight:700}
+.op-sec>h4 small{color:var(--muted);font-weight:500;font-size:11.5px;direction:ltr}
+.op-two{display:grid;grid-template-columns:1.1fr 1fr;gap:10px}
+.op-box{background:var(--panel2);border:1px solid var(--line);border-radius:12px;padding:12px 14px;min-width:0}
+.op-px b{display:block;font-size:30px;line-height:1.15;direction:ltr;text-align:right}
+.op-px .op-chg{font-size:15px}
+.op-px small{display:block;color:var(--muted);font-size:12px;margin-top:6px;line-height:1.6}
+.op-spark{display:block;width:100%;height:46px;margin-top:8px}
+.op-trend{display:grid;gap:8px}
+.op-trend p{margin:0;color:var(--muted);font-size:12.5px;line-height:1.6}
+.op-mini{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px}
+.op-mini div{text-align:center;border-radius:10px;background:var(--panel);border:1px solid var(--line);padding:6px 4px}
+.op-mini span{display:block;color:var(--muted);font-size:11px}
+.op-pl{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:8px}
+.op-pl>div{background:var(--panel2);border:1px solid var(--line);border-radius:12px;padding:9px 10px;min-width:0}
+.op-pl>div.mine{border-color:color-mix(in srgb,var(--steady) 60%,var(--line))}
+.op-pl>div>span{display:block;color:var(--muted);font-size:11.5px;line-height:1.4}
+.op-pl>div>b{display:block;font-size:17px;margin-top:2px}
+.op-pl em{display:inline-block;font-style:normal;font-size:11px;font-weight:700;border-radius:999px;padding:1px 8px;margin-top:4px}
+.op-pl em.up{color:var(--go);background:color-mix(in srgb,var(--go) 16%,transparent)}
+.op-pl em.dn{color:var(--stop);background:color-mix(in srgb,var(--stop) 16%,transparent)}
+.op-pl small{display:block;color:var(--muted);font-size:10.5px;margin-top:3px}
+.op-facts{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+.op-facts>div{background:var(--panel2);border:1px solid var(--line);border-radius:12px;padding:8px 10px;min-width:0}
 .op-facts>div>span{display:block;color:var(--muted);font-size:11.5px;line-height:1.4}.op-facts b{font-size:15px}
-.op-facts i{display:block;font-style:normal;color:var(--muted);font-size:10.5px;margin-top:2px;direction:ltr;text-align:right;overflow-wrap:anywhere}
-.op-parts{display:grid;gap:6px;margin-top:12px}
-.op-part{display:grid;grid-template-columns:150px minmax(0,1fr) 52px;gap:8px;align-items:center;font-size:13px}
+.op-facts i{display:block;font-style:normal;color:var(--muted);font-size:10.5px;margin-top:2px;overflow-wrap:anywhere}
+.op-parts{display:grid;gap:7px}
+.op-part{display:grid;grid-template-columns:170px minmax(0,1fr) 52px;gap:8px;align-items:center;font-size:13px}
 .op-part>span:first-child{color:var(--muted)}.op-part>span:last-child{direction:ltr;text-align:left}
 .op-bar{height:8px;border-radius:999px;background:var(--panel2);border:1px solid var(--line);overflow:hidden}.op-bar i{display:block;height:100%;background:var(--c)}
-.op-cols{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:12px}
+.op-cols{display:grid;grid-template-columns:1fr 1fr;gap:10px}
 .op-cols>div{background:var(--panel2);border:1px solid var(--line);border-radius:12px;padding:10px 12px;font-size:13.5px;line-height:1.7}
-.op-cols h4{margin:0 0 4px;font-size:13px;color:var(--muted);font-weight:600}.op-cols ul{margin:0;padding-inline-start:18px}
-.op-kill{display:grid;gap:6px;margin-top:12px}
-.op-kill div{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 10px;align-items:center;background:var(--panel2);border:1px solid var(--line);border-radius:12px;padding:8px 12px;font-size:13.5px}
+.op-cols h5{margin:0 0 4px;font-size:12.5px;color:var(--muted);font-weight:600}.op-cols ul{margin:0;padding-inline-start:18px}
+.op-kill{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.op-kill>div{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 10px;align-items:center;background:var(--panel2);border:1px solid var(--line);border-radius:12px;padding:9px 12px;font-size:13.5px}
 .op-kill small{grid-column:1/-1;color:var(--muted);font-size:12px}
-.op-cool{margin-top:12px;padding:10px 12px;border-radius:12px;border:1px dashed var(--line);background:var(--panel2);font-size:13.5px;line-height:1.7}
+.op-cool{margin-top:16px;padding:11px 14px;border-radius:12px;border:1px dashed var(--line);background:var(--panel2);font-size:13.5px;line-height:1.75}
 .op-cool.on{border-style:solid;border-color:color-mix(in srgb,var(--steady) 60%,var(--line))}
 .op-cool.ready{border-style:solid;border-color:color-mix(in srgb,var(--go) 60%,var(--line));background:color-mix(in srgb,var(--go) 8%,var(--panel2))}
 .op-cool .no{display:block;margin-top:4px;color:var(--warn);font-weight:700}
 .op-list{display:grid;gap:6px;margin-top:10px}
-.op-list div{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:2px 10px;background:var(--panel2);border:1px solid var(--line);border-radius:12px;padding:8px 12px;font-size:13.5px}
+.op-list>div{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:2px 10px;background:var(--panel2);border:1px solid var(--line);border-radius:12px;padding:9px 12px;font-size:13.5px}
 .op-list small{grid-column:1/-1;color:var(--muted);font-size:12.5px;line-height:1.6}
-.op-src{margin-top:10px;color:var(--muted);font-size:11.5px;line-height:1.6;direction:ltr;text-align:right}
-@media (max-width:640px){.op-sum{grid-template-columns:repeat(3,minmax(0,1fr))}.op-facts{grid-template-columns:repeat(2,minmax(0,1fr))}
-.op-cols{grid-template-columns:1fr}.op-part{grid-template-columns:110px minmax(0,1fr) 44px;font-size:12.5px}.op-score b{font-size:26px}}
+.op-src{margin-top:12px;color:var(--muted);font-size:11.5px;line-height:1.6}
+.op-h{margin:18px 0 8px;font-size:15px;font-weight:700;color:var(--ink)}
+@media (max-width:640px){
+.op-sum{grid-template-columns:repeat(3,minmax(0,1fr))}.op-sum b{font-size:18px}
+.op-row.op-th{display:none}
+.op-row{grid-template-columns:30px minmax(0,1fr) auto;gap:6px 10px;padding:12px 2px}
+.op-row .r{grid-row:1/3;align-self:start}.op-row .n{grid-column:2;grid-row:1}.op-row .s{grid-column:3;grid-row:1}
+.op-row .m{display:flex;flex-wrap:wrap;align-items:center;gap:4px 12px;grid-column:2/4;grid-row:2;font-size:13px}
+.op-ml{display:inline}
+.op-two,.op-cols,.op-kill{grid-template-columns:1fr}
+.op-pl{grid-template-columns:repeat(2,minmax(0,1fr))}
+.op-facts{grid-template-columns:repeat(2,minmax(0,1fr))}
+.op-part{grid-template-columns:118px minmax(0,1fr) 44px;font-size:12.5px}
+.op-px b{font-size:26px}
+}
 </style>"""
 
 VERDICT_COLOR = {"research": "#2BD67B", "watch": "#4DA3FF", "watch_only": "#FFB020", "reject": "#FF5A5F"}
+TREND_COLOR = {"up": "#2BD67B", "down": "#FF5A5F", "side": "#FFB020", None: "#9AA8B6"}
+TREND_GLYPH = {"up": "▲", "down": "▼", "side": "◆", None: "•"}
 STATE = {"ok": ("سليم", "#2BD67B"), "near": ("قريب", "#FFB020"), "hit": ("مُفعّل", "#FF5A5F"), None: ("غير متحقق", "#9AA8B6")}
 COOL_TAG = {"cooling": ("تبريد", "#4DA3FF"), "ready": ("مؤهلة لكتابة تعديل", "#2BD67B"),
             "failed": ("لم تعد مؤهلة", "#FF5A5F"), "gone": ("غير موجودة", "#9AA8B6")}
@@ -7141,6 +7422,7 @@ NO_BUY_TEXT = "الشراء غير ممكن حتى يبلغ رصيد الخان�
 NO_BUY = NO_BUY_TEXT.replace("$", "&#36;")
 
 
+# ------------------------------------------------------------------ formatting
 def _n(text) -> str:
     return _NUMS.sub(lambda m: f'<span class="num">{m.group(0)}</span>', escape(str(text))).replace("$", "&#36;")
 
@@ -7156,6 +7438,18 @@ def money(v) -> str:
     return f"${v:,.0f}"
 
 
+def price(v) -> str:
+    if v is None:
+        return "—"
+    if v >= 1000:
+        return f"${v:,.0f}"
+    if v >= 1:
+        return f"${v:,.2f}"
+    if v >= 0.01:
+        return f"${v:.4f}"
+    return f"${v:.4g}"
+
+
 def pct(v, signed=True, digits=0) -> str:
     if v is None:
         return "—"
@@ -7165,18 +7459,46 @@ def pct(v, signed=True, digits=0) -> str:
     return f"{x:+,.{digits}f}%" if signed and x else f"{x:,.{digits}f}%"
 
 
+def chg(v, digits=1) -> str:
+    """▲ 2.3% in green, ▼ 4.1% in red, — when unknown."""
+    if v is None:
+        return '<span class="op-chg na">—</span>'
+    x = v * 100
+    if abs(x) < 0.05:
+        return '<span class="op-chg na">0%</span>'
+    up = x > 0
+    return f'<span class="op-chg {"up" if up else "dn"}">{"▲" if up else "▼"} {abs(x):,.{digits}f}%</span>'
+
+
+def _usd(text: str) -> str:
+    return escape(text).replace("$", "&#36;")
+
+
 def _tag(text, color) -> str:
     return f'<span class="op-tag" style="--t:{color}">{escape(text)}</span>'
+
+
+def _trend_chip(tr: dict) -> str:
+    return (f'<span class="op-tr" style="--t:{TREND_COLOR[tr["key"]]}">{TREND_GLYPH[tr["key"]]} '
+            f'{escape(tr["label"])}</span>')
 
 
 def _fact(label, value, src=None) -> str:
     return f'<div><span>{escape(label)}</span><b>{_n(value)}</b>' + (f"<i>{escape(src)}</i>" if src else "") + "</div>"
 
 
-def _when(iso: str | None) -> str:
-    if not iso:
+def _clock(dt) -> str:
+    """'16 ديسمبر 2026 · <13:00> بتوقيت النرويج' with the time kept in one left-to-right piece."""
+    stamp = local_stamp(dt)
+    if stamp == "—":
         return "—"
-    return iso.replace("T", " ")[:16] + " UTC"
+    day, _, clock = stamp.partition(" · ")
+    return f'{escape(day)} · <span class="num">{clock}</span> {LOCAL_LABEL}'
+
+
+def _time_only(dt) -> str:
+    stamp = local_stamp(dt, with_date=False)
+    return "—" if stamp == "—" else f'<span class="num">{stamp}</span>'
 
 
 def notice(text: str) -> str:
@@ -7184,29 +7506,118 @@ def notice(text: str) -> str:
 
 
 def unavailable(reason: str) -> str:
-    return (f'<div class="rr rr-card"><h3>أفضل 10 فرص جديدة</h3><p class="cap">{escape(reason)}</p>'
-            f'<p class="op-ban"><b>بحثي فقط.</b> لا شراء من هذا التبويب.</p></div>')
+    return (f'<div class="rr rr-card op-hero"><div class="op-top"><h3>أفضل 10 فرص جديدة</h3><span class="op-pill">بحثي فقط</span></div>'
+            f'<p class="cap">{escape(reason)}</p></div>')
 
 
-def intro_card(out: dict, hr_cash) -> str:
+# ------------------------------------------------------------------ header
+def intro_card(out: dict, hr_cash, now: datetime) -> str:
     c = out.get("counts", {})
-    cash = "" if hr_cash is None else f" رصيد خانتك الآن {_n(money(hr_cash))}."
+    as_of = out.get("as_of")
+    nxt = None
+    try:
+        nxt = datetime.fromisoformat(as_of) + timedelta(seconds=21600)
+    except (TypeError, ValueError):
+        pass
     boxes = (("فُحص", c.get("universe")), ("اجتاز كل البوابات", c.get("eligible")), ("مراقبة فقط", c.get("watch")),
-             ("مرفوض", c.get("rejected")), ("التغطية", pct(out.get("coverage"), signed=False)),
-             ("آخر تحديث UTC", _when(out.get("as_of"))[11:16]))
+             ("مرفوض", c.get("rejected")), ("اكتمال البيانات", pct(out.get("coverage"), signed=False)))
     tiles = "".join(f'<div><span>{escape(a)}</span><b>{_n("—" if b is None else b)}</b></div>' for a, b in boxes)
+    cash = "" if hr_cash is None else f" · رصيد خانتك الآن <b>{_n(money(hr_cash))}</b>"
     key = "" if out.get("cg_key") else (
         '<p class="sc-warn strong">مفتاح CoinGecko غير مضاف: لا تاريخ سعر ولا تضخم مقاس، فكل العملات «مراقبة فقط». '
         'أضف CG_API_KEY في Secrets.</p>')
     errs = "" if not out.get("errors") else (
         '<p class="sc-warn">مصادر لم ترد في آخر فحص (حقولها «غير متحقق» وليست محايدة): '
         + escape("، ".join(sorted(set(e.split(":")[0] for e in out["errors"])))) + "</p>")
-    return (f'<div class="rr rr-card"><h3>أفضل 10 فرص جديدة</h3>'
-            f'<p class="cap">فحص مؤسسي لخانة المخاطرة العالية: من أعلى 200 بروتوكول بإيراد 30 يوماً، بعد بوابات العمر '
-            f'والإيراد والتضخم والسيولة والتدقيق. آخر تحديث {_n(_when(out.get("as_of")))} · يتجدد كل 6 ساعات.</p>'
-            f'<p class="op-ban"><b>بحثي فقط، وليس توصية مالية.</b> لا زر شراء هنا. المرشح يدخل تبريد 30 يوماً كما يشترط '
-            f'دستورك، ثم تعيد الأداة فحصه، والشراء إن حدث فهو ضمن خانة المخاطرة العالية (5%) فقط. '
-            f'{NO_BUY}.{cash}</p><div class="op-sum">{tiles}</div>{key}{errs}</div>')
+    return (f'<div class="rr rr-card op-hero"><div class="op-top"><div><h3>أفضل 10 فرص جديدة</h3>'
+            f'<p class="cap">لخانة المخاطرة العالية · من أعلى 200 بروتوكول بإيراد 30 يوماً بعد بوابات العمر والإيراد والتضخم '
+            f'والسيولة والتدقيق</p></div><span class="op-pill">بحثي فقط · ليس توصية</span></div>'
+            f'<div class="op-status"><span>آخر فحص: <b>{_clock(as_of)}</b> ({escape(ago_ar(as_of, now))})</span>'
+            f'<span>الفحص التالي نحو <b>{_time_only(nxt)}</b></span><span>الأسعار تتحدث كل 30 ثانية</span></div>'
+            f'<div class="op-sum">{tiles}</div>'
+            f'<div class="op-rule"><b>القاعدة:</b> لا شراء من هذا التبويب. المرشح يدخل تبريد 30 يوماً ثم يُعاد فحصه، '
+            f'والشراء إن حدث فضمن خانة المخاطرة العالية (5%) فقط. {NO_BUY}{cash}.</div>{key}{errs}</div>')
+
+
+# ------------------------------------------------------------------ ranking board
+def _one_year(t: dict):
+    rows = [r for r in opps.pnl(t) if r["label"] == "قبل سنة"]
+    return rows[0]["value"] if rows else None
+
+
+def board_card(tokens: list[dict]) -> str:
+    if not tokens:
+        return ""
+    head = ('<div class="op-row op-th"><span>#</span><span>العملة</span><span>السعر</span><span>24 ساعة</span>'
+            '<span>الاتجاه</span><span>لو اشتريت قبل سنة</span><span style="text-align:center">النتيجة</span></div>')
+    rows = []
+    for t in tokens:
+        color = VERDICT_COLOR.get(t.get("verdict"), "#4DA3FF")
+        tr = opps.trend(t)
+        score = t.get("score") or 0
+        rows.append(
+            f'<div class="op-row" style="--c:{color}"><span class="r">{t.get("rank") or "·"}</span>'
+            f'<span class="n"><b>{escape(t.get("name") or "")}</b><small><span class="op-sym">{escape(t.get("symbol") or "")}</span>'
+            f' · {escape(t.get("verdict_text") or "")}</small></span>'
+            f'<span class="m"><span class="p">{_usd(price(t.get("price")))}</span>'
+            f'<span><small class="op-ml">24 ساعة</small>{chg(t.get("chg_24h"))}</span>'
+            f'<span>{_trend_chip(tr)}</span>'
+            f'<span><small class="op-ml">قبل سنة</small>{chg(_one_year(t), 0)}</span></span>'
+            f'<span class="s"><b>{_n(format(score, ".0f"))}</b><i><em style="width:{min(100, score):.0f}%"></em></i></span></div>')
+    return (f'<div class="rr rr-card"><h3>الترتيب</h3><p class="cap">أولوية بحث وليست عائداً متوقعاً. السعر والتغير مباشران من CoinGecko؛ '
+            f'الاتجاه من متوسطي 50 و200 يوم. افتح أي عملة تحت الجدول لتفاصيلها.</p><div class="op-board">{head}{"".join(rows)}</div></div>')
+
+
+# ------------------------------------------------------------------ detail card
+def _spark(t: dict) -> str:
+    px = list((t.get("px") or [])[-90:])
+    if t.get("price_live") and t.get("price") and px:
+        px[-1] = t["price"]
+    if len(px) < 10:
+        return ""
+    lo, hi = min(px), max(px)
+    span = (hi - lo) or hi or 1
+    w, h = 300, 46
+    pts = " ".join(f"{i * w / (len(px) - 1):.1f},{h - 3 - (v - lo) / span * (h - 6):.1f}" for i, v in enumerate(px))
+    color = "#2BD67B" if px[-1] >= px[0] else "#FF5A5F"
+    return (f'<svg class="op-spark" viewBox="0 0 {w} {h}" preserveAspectRatio="none" aria-label="سعر 90 يوماً">'
+            f'<polyline points="{pts}" fill="none" stroke="{color}" stroke-width="2" vector-effect="non-scaling-stroke"/></svg>')
+
+
+def _price_box(t: dict) -> str:
+    when = _clock(t.get("price_time")) if t.get("price_time") else "—"
+    basis = "مباشر من شريط الأسعار" if t.get("price_live") else "من آخر فحص"
+    return (f'<div class="op-box op-px"><b>{_usd(price(t.get("price")))}</b>{chg(t.get("chg_24h"), 2)} '
+            f'<span style="color:var(--muted);font-size:12.5px">خلال 24 ساعة</span>'
+            f'{_spark(t)}<small>آخر سعر: {when} · {basis}<br>الخط: آخر 90 يوماً</small></div>')
+
+
+def _trend_box(t: dict) -> str:
+    tr = opps.trend(t)
+    c90 = t.get("price_chg_90")
+    mini = "".join(f'<div><span>{escape(a)}</span>{chg(b)}</div>' for a, b in
+                   (("7 أيام", t.get("chg_7d")), ("30 يوماً", t.get("chg_30d") if t.get("chg_30d") is not None else t.get("hist_chg_30")),
+                    ("90 يوماً", c90)))
+    ma = []
+    if t.get("vs_ma50") is not None:
+        ma.append(f"عن متوسط 50 يوماً {pct(t['vs_ma50'])}")
+    if t.get("vs_ma200") is not None:
+        ma.append(f"عن متوسط 200 يوم {pct(t['vs_ma200'])}")
+    return (f'<div class="op-box op-trend"><div>{_trend_chip(tr)}</div><p>{escape(tr["why"])}</p>'
+            f'<div class="op-mini">{mini}</div>' + (f'<p>{_n(" · ".join(ma))}</p>' if ma else "") + "</div>")
+
+
+def _pnl_box(t: dict, cool: dict | None) -> str:
+    cells = []
+    for r in opps.pnl(t, cool):
+        v = r["value"]
+        badge = ""
+        if v is not None and not r.get("ath"):
+            badge = '<em class="up">ربح</em>' if v > 0.0005 else '<em class="dn">خسارة</em>' if v < -0.0005 else ""
+        sub = f'<small>{escape(ar_date(r["day"]))}</small>' if r.get("day") else ""
+        cells.append(f'<div class="{"mine" if r.get("mine") else ""}"><span>{escape(r["label"])}</span>'
+                     f'<b>{_n(pct(v, digits=1))}</b>{badge}{sub}</div>')
+    return f'<div class="op-pl">{"".join(cells)}</div>'
 
 
 def _thesis(t: dict) -> list[str]:
@@ -7228,33 +7639,41 @@ def _thesis(t: dict) -> list[str]:
     return out[:4]
 
 
-def token_card(t: dict, cool: dict | None, hr_cash, today: date) -> str:
+def _sec(title: str, body: str, src: str = "") -> str:
+    return f'<div class="op-sec"><h4><span>{escape(title)}</span>' + (f"<small>{escape(src)}</small>" if src else "") + f"</h4>{body}</div>"
+
+
+def detail_card(t: dict, cool: dict | None, hr_cash, today: date) -> str:
     color = VERDICT_COLOR.get(t.get("verdict"), "#4DA3FF")
     tags = [_tag(t.get("verdict_text") or "", color)]
     if t.get("fresh"):
         tags.append(_tag("انعطاف إيراد", "#4DA3FF"))
     if t.get("category"):
         tags.append(_tag(t["category"], "#9AA8B6"))
-    if t.get("kraken"):
-        tags.append(_tag("Kraken", "#9AA8B6"))
-    if t.get("coinbase"):
-        tags.append(_tag("Coinbase", "#9AA8B6"))
     if t.get("audited") is True:
-        tags.append(_tag("مُدقّق", "#9AA8B6"))
+        tags.append(_tag("مُدقّق أمنياً", "#9AA8B6"))
     ratio = t["mc"] / t["fdv"] if t.get("mc") and t.get("fdv") else None
-    facts = "".join((
+    listed = " · ".join(x for x, on in (("Kraken", t.get("kraken")), ("Coinbase", t.get("coinbase"))) if on) or "غير مدرج"
+    fundamentals = "".join((
         _fact("إيراد 30 يوماً", money(t.get("rev30")), "DefiLlama"),
         _fact("للحائزين 30 يوماً", money(t.get("hr30")), "DefiLlama"),
-        _fact("العائد الصافي/سنة", pct(t.get("net_yield"), digits=1), "حساب: عائد الحائزين − التضخم"),
-        _fact("التضخم المقاس/سنة", pct(t.get("dilution"), digits=1), "CoinGecko: القيمة ÷ السعر"),
+        _fact("عائد الحائزين/سنة", pct(t.get("hr_yield"), signed=False, digits=1), "÷ القيمة السوقية"),
+        _fact("انعطاف الإيراد", "—" if t.get("inflection") is None else f"{t['inflection']:.2f}x", "90 ÷ 90–180 يوماً"),
+        _fact("الإيراد 90 يوماً", pct(t.get("rev_chg_90")), "مقابل الـ90 قبلها"),
+        _fact("عمر الإيراد", "—" if t.get("age_days") is None else f"{t['age_days'] // 30} شهراً", "DefiLlama"),
+    ))
+    valuation = "".join((
+        _fact("العائد الصافي/سنة", pct(t.get("net_yield"), digits=1), "عائد الحائزين − التضخم"),
+        _fact("التضخم المقاس/سنة", pct(t.get("dilution"), digits=1), "القيمة ÷ السعر، 180 يوماً"),
         _fact("السعر ÷ الرسوم السنوية", "—" if t.get("pf") is None else f"{t['pf']:.1f}x", "CoinGecko + DefiLlama"),
         _fact("القيمة السوقية", money(t.get("mc")), "CoinGecko"),
+        _fact("المخففة بالكامل", money(t.get("fdv")), "CoinGecko"),
         _fact("المتداول ÷ المخفف", pct(ratio, signed=False), "CoinGecko"),
-        _fact("انعطاف الإيراد", "—" if t.get("inflection") is None else f"{t['inflection']:.2f}x", "90 ÷ 90–180 يوماً"),
-        _fact("السعر 90 يوماً", pct(t.get("price_chg_90")), "CoinGecko"),
-        _fact("الإيراد 90 يوماً", pct(t.get("rev_chg_90")), "DefiLlama"),
+    ))
+    liquidity = "".join((
         _fact("حجم 24 ساعة", money(t.get("volume")), "CoinGecko"),
-        _fact("عمر الإيراد", "—" if t.get("age_days") is None else f"{t['age_days'] // 30} شهراً", "DefiLlama"),
+        _fact("الحجم ÷ القيمة", pct(t.get("vol_mc"), signed=False, digits=1), "الصحي 0.5%–30%"),
+        _fact("الإدراج", listed, "مطابقة بالرمز"),
     ))
     got = t.get("parts") or {}
     parts = "".join(
@@ -7271,20 +7690,32 @@ def token_card(t: dict, cool: dict | None, hr_cash, today: date) -> str:
     watch = f'<p class="sc-warn">{escape(t["watch_reason"])}</p>' if t.get("watch_reason") else ""
     return (f'<div class="rr rr-card op-tok" style="--c:{color}"><div class="op-head"><div><h3>{rank}{escape(t.get("name") or "")}'
             f'<span class="op-sym">{escape(t.get("symbol") or "")}</span></h3><div class="op-tags">{"".join(tags)}</div></div>'
-            f'<div class="op-score"><b>{_n(score)}</b><small>من 100 · أولوية بحث</small></div></div>'
-            f'{watch}<div class="op-facts">{facts}</div><div class="op-parts">{parts}</div>'
-            f'<div class="op-cols"><div><h4>لماذا اجتاز</h4><ul>{thesis}</ul></div>'
-            f'<div><h4>الحجة المضادة</h4><ul>{bear}</ul></div></div>'
-            f'<div class="op-cols"><div style="grid-column:1/-1"><h4>مفاتيح الإيقاف الأربعة (إن ملكتها لاحقاً، أي واحد منها يعني الخروج)</h4>'
-            f'<div class="op-kill">{kills}</div></div></div>{cool_box(t, cool, hr_cash, today)}'
-            f'<p class="op-src">{escape(t.get("gecko") or "")} · DefiLlama: {escape(t.get("slug") or "")}</p></div>')
+            f'<div class="op-score"><b>{_n(score)}</b><small>من 100 · أولوية بحث</small></div></div>{watch}'
+            + _sec("السعر والاتجاه", f'<div class="op-two">{_price_box(t)}{_trend_box(t)}</div>', "CoinGecko")
+            + _sec("ربح أو خسارة اليوم لمن اشترى…", _pnl_box(t, cool), "على السعر الحالي")
+            + _sec("الإيراد", f'<div class="op-facts">{fundamentals}</div>')
+            + _sec("التقييم والتضخم", f'<div class="op-facts">{valuation}</div>')
+            + _sec("السيولة والإدراج", f'<div class="op-facts">{liquidity}</div>')
+            + _sec(f"النتيجة {score} من 100", f'<div class="op-parts">{parts}</div>', "نسبية بين المرشحين")
+            + _sec("الحجة", f'<div class="op-cols"><div><h5>لماذا اجتاز</h5><ul>{thesis}</ul></div>'
+                            f'<div><h5>الحجة المضادة</h5><ul>{bear}</ul></div></div>')
+            + _sec("مفاتيح الإيقاف الأربعة", f'<div class="op-kill">{kills}</div>', "أي واحد منها = خروج إن ملكتها")
+            + cool_box(t, cool, hr_cash, today)
+            + f'<p class="op-src">CoinGecko: {escape(t.get("gecko") or "")} · DefiLlama: {escape(t.get("slug") or "")}</p></div>')
 
 
-def cool_state(t: dict | None, start: str, today: date) -> dict:
+# backwards name
+token_card = detail_card
+
+
+# ------------------------------------------------------------------ cooling
+def cool_state(t: dict | None, start: str, today: date, start_price: float | None = None) -> dict:
     """Where a cooled token stands today: still cooling, eligible to write an amendment, or no longer eligible."""
     c = opps.cooling(start, today)
+    c["price"] = start_price
+    ends = ar_date(c["ends"])
     if not c["done"]:
-        c.update(state="cooling", text=f"اليوم {c['day']} من 30 · ينتهي {c['ends']}.")
+        c.update(state="cooling", text=f"اليوم {c['day']} من 30 · ينتهي {ends}.")
     elif t is None:
         c.update(state="gone", text="انتهى التبريد، لكن العملة ليست في نتائج فحص اليوم (خرجت من النطاق أو البيانات ناقصة).")
     elif t.get("reject"):
@@ -7302,20 +7733,30 @@ def cool_box(t: dict, cool: dict | None, hr_cash, today: date) -> str:
     no = f'<span class="no">{NO_BUY}.</span>' if low else (
         f'<span>رصيد الخانة {_n(money(hr_cash))}: الحد الأدنى للشراء متحقق، والشراء يبقى قرارك بعد كتابة التعديل.</span>')
     if not cool:
-        return (f'<div class="op-cool">التبريد لم يبدأ. زر «ابدأ التبريد» تحت البطاقة يحفظ تاريخ اليوم في رابط محفظتك، '
+        return (f'<div class="op-cool"><b>التبريد لم يبدأ.</b> الزر تحت هذه البطاقة يحفظ تاريخ اليوم وسعره في رابط محفظتك، '
                 f'وبعد 30 يوماً تعيد الأداة الفحص.{no}</div>')
-    return f'<div class="op-cool {"ready" if cool["state"] == "ready" else "on"}"><b>التبريد:</b> {_n(cool["text"])}{no}</div>'
+    return (f'<div class="op-cool {"ready" if cool["state"] == "ready" else "on"}"><b>التبريد:</b> بدأ {escape(ar_date(cool["start"]))} · '
+            f'{_n(cool["text"])}{no}</div>')
 
 
 def cooling_card(rows: list[tuple[str, dict, dict | None]], hr_cash) -> str:
     if not rows:
         return ""
-    items = "".join(
-        f'<div><span><b>{escape((t or {}).get("name") or gid)}</b> <span class="op-sym">{escape((t or {}).get("symbol") or "")}</span></span>'
-        f'{_tag(*COOL_TAG[c["state"]])}<small>بدأ {_n(c["start"])} · {_n(c["text"])}</small></div>' for gid, c, t in rows)
+    items = []
+    for gid, c, t in rows:
+        t = t or {}
+        since = None
+        if t.get("price"):
+            start_px = c.get("price") or opps.price_on(t, c["start"])
+            since = t["price"] / start_px - 1 if start_px else None
+        px = f'{_usd(price(t.get("price")))} · منذ البدء {chg(since)}' if t.get("price") else ""
+        items.append(
+            f'<div><span><b>{escape(t.get("name") or gid)}</b> <span class="op-sym">{escape(t.get("symbol") or "")}</span></span>'
+            f'{_tag(*COOL_TAG[c["state"]])}<small>بدأ {escape(ar_date(c["start"]))} · {_n(c["text"])}'
+            + (f"<br>{px}" if px else "") + "</small></div>")
     low = hr_cash is None or hr_cash < opps.HR_BUY_AT
     return (f'<div class="rr rr-card"><h3>قائمة التبريد</h3><p class="cap">محفوظة في رابط محفظتك. «مؤهلة لكتابة تعديل» '
-            f'تعني أن تكتب التعديل وتعتمده بقواعد دستورك، لا أن تشتري الآن.</p><div class="op-list">{items}</div>'
+            f'تعني أن تكتب التعديل وتعتمده بقواعد دستورك، لا أن تشتري الآن.</p><div class="op-list">{"".join(items)}</div>'
             + (f'<p class="op-ban">{NO_BUY}.</p>' if low else "") + "</div>")
 
 
@@ -7329,6 +7770,10 @@ def list_card(title: str, cap: str, rows: list[dict], field: str) -> str:
     return f'<div class="rr rr-card"><h3>{escape(title)}</h3><p class="cap">{escape(cap)}</p><div class="op-list">{items}</div></div>'
 
 
+def heading(text: str) -> str:
+    return f'<div class="rr op-h">{escape(text)}</div>'
+
+
 def method() -> str:
     gates = (
         "النطاق: أعلى 200 بروتوكول بإيراد 30 يوماً (DefiLlama)، مجمّعة حسب البروتوكول الأم، بلا منصات مركزية ولا مُصدري عملات مستقرة ولا مشتقات التخزين السائل ولا سلاسل، وبلا BTC وETH وSOL وLINK.",
@@ -7340,15 +7785,24 @@ def method() -> str:
         "النتيجة من 100: الإيراد والعائد 30، اقتصاد الرمز 20، جودة الإيراد 15، السيولة والإدراج 15، التقييم والتباعد 10، الانعطاف 10. النسب مئينية داخل المرشحين، فهي ترتيب نسبي لا قيمة مطلقة.",
         "«بحث معمّق بعد التبريد» = 60 من 100 أو أكثر مع اجتياز كل البوابات. ما دون ذلك «مراقبة».",
     )
+    reading = (
+        "الاتجاه: «صاعد» حين يكون السعر فوق متوسطي 50 و200 يوم والمتوسط القصير فوق الطويل، و«هابط» حين يكون العكس في الثلاثة، وغير ذلك «متذبذب».",
+        "ربح أو خسارة: نتيجة من اشترى قبل شهر أو 3 أشهر أو سنة لو باع بالسعر الحالي، ومنذ يوم بدء تبريدك. هذا وصف لما حدث، لا توقع.",
+        "السعر الحالي يأتي مع شريط الأسعار كل 30 ثانية؛ قبل أول تحديث له يظهر سعر آخر فحص مع وقته.",
+        "كل الأوقات بتوقيت النرويج.",
+    )
     limits = (
         "لا يوجد اختبار تاريخي عادل لهذا الفحص: العملات الميتة تختفي من البيانات (انحياز البقاء)، فالترتيب أولوية بحث وليس عائداً متوقعاً.",
         "جداول فك القفل ونسب المطلعين في DefiLlama مدفوعة، فالأداة تستعمل بدلاً منها المتداول ÷ المخفف والتضخم المقاس فعلاً.",
         "الإدراج في Kraken وCoinbase يُطابق بالرمز، وقد يتشابه رمزان لعملتين مختلفتين: تحقق يدوياً قبل أي خطوة.",
         "مفاتيح الإيقاف تُحسب من آخر فحص (كل 6 ساعات)، وعتبة «قريب» تحذير مبكر وليست قاعدة خروج.",
     )
-    return ('<div class="rr rr-card"><h3>البوابات بالترتيب</h3><ol>' + "".join(f"<li>{_n(x)}</li>" for x in gates)
-            + '</ol><h3 style="margin-top:12px">حدود الطريقة</h3><ul>' + "".join(f"<li>{_n(x)}</li>" for x in limits)
-            + "</ul></div>")
+
+    def block(title, items, tag="ul"):
+        return f'<h3 style="margin-top:12px">{title}</h3><{tag}>' + "".join(f"<li>{_n(x)}</li>" for x in items) + f"</{tag}>"
+
+    return ('<div class="rr rr-card">' + block("البوابات بالترتيب", gates, "ol") + block("كيف تقرأ البطاقة", reading)
+            + block("حدود الطريقة", limits) + "</div>")
 '''
 
 
@@ -7411,7 +7865,7 @@ try:
 except Exception:  # noqa: BLE001 - no secrets file is fine
     pass
 
-from radar import config, cycles, feed, lab, opps, risk, scenarios, store, ui, ui_bonds, ui_cycles, ui_lab, ui_opps, ui_scenarios, ui_v51, v51  # noqa: E402
+from radar import config, cycles, feed, lab, opps, risk, scenarios, sources, store, ui, ui_bonds, ui_cycles, ui_lab, ui_opps, ui_scenarios, ui_v51, v51  # noqa: E402
 from radar.cache import DiskCache  # noqa: E402
 from radar.collect import CORE_KEYS, CYCLE_KEYS, collect_all  # noqa: E402
 from radar.engine import MATRIX, cycle_phase, decide  # noqa: E402
@@ -7673,7 +8127,7 @@ def _scenario_store() -> dict:
     return {}
 
 
-def opps_tab(data: dict, portfolio: dict | None, now: datetime) -> None:
+def opps_tab(data: dict, portfolio: dict | None, now: datetime, prices: dict) -> None:
     """New opportunities: research only. The cooling list lives in the portfolio link (field "watch")."""
     today = now.date()
     hr_cash = v51.num((portfolio or {}).get("hr_cash")) if portfolio else None
@@ -7684,7 +8138,7 @@ def opps_tab(data: dict, portfolio: dict | None, now: datetime) -> None:
                                  if f is None or f.error == "still loading" else
                                  "تعذر الفحص الآن: مصادر DefiLlama أو CoinGecko لم ترد. تُعاد المحاولة تلقائياً."))
     else:
-        html(ui_opps.intro_card(out, hr_cash))
+        html(ui_opps.intro_card(out, hr_cash, now))
     if st.button("تحديث الفحص ↻", key="opps_refresh", use_container_width=True,
                  help="يعيد الفحص كاملاً في الخلفية (نحو دقيقتين)؛ الفحص يتجدد وحده كل 6 ساعات"):
         collect_all(get_cache(), force=True, keys=["opps"], wait=1.0)
@@ -7694,33 +8148,49 @@ def opps_tab(data: dict, portfolio: dict | None, now: datetime) -> None:
         html(ui_opps.notice(msg))
     if out is None:
         return
-    found = {t.get("gecko"): t for key in ("rejected", "watch", "more", "top") for t in out.get(key) or [] if t.get("gecko")}
     watch = opps.parse_watch((portfolio or {}).get("watch"))
-    cools = {gid: ui_opps.cool_state(found.get(gid), start, today) for gid, start in watch.items()}
+    # live prices for the board, the cards and the cooling list ride the price bar's CoinGecko call
+    shown = [t.get("gecko") for t in (out.get("top") or []) + (out.get("more") or []) if t.get("gecko")]
+    sources.EXTRA_IDS[:] = list(dict.fromkeys(shown + list(watch)))[:40]
+    coins_f = data.get("coins")
+    live_at = coins_f.fetched_at if coins_f is not None and coins_f.ok else None
+
+    def live(t: dict | None) -> dict | None:
+        return None if t is None else opps.with_live(t, prices.get(t.get("gecko")), live_at)
+
+    found = {t.get("gecko"): t for key in ("rejected", "watch", "more", "top") for t in out.get(key) or [] if t.get("gecko")}
+    cools = {gid: ui_opps.cool_state(found.get(gid), w["start"], today, w.get("price")) for gid, w in watch.items()}
+    top = [live(t) for t in out.get("top") or []]
 
     def set_watch(items: dict) -> None:
         save_portfolio({**portfolio, "watch": opps.format_watch(items)})
         st.rerun()
 
-    if not out.get("top"):
+    if not top:
         html(ui_opps.unavailable("لا عملة اجتازت كل البوابات في فحص اليوم. هذا مقبول: الفحص يرفض أكثر مما يقبل."))
-    for t in out.get("top") or []:
+    else:
+        html(ui_opps.board_card(top))
+        html(ui_opps.heading("التفاصيل"))
+    for t in top:
         gid = t.get("gecko")
-        html(ui_opps.token_card(t, cools.get(gid), hr_cash, today))
-        if not portfolio:
-            st.caption("احفظ محفظتك أولاً في تبويب «محفظتي» ليُحفظ التبريد في رابطك.")
-        elif gid in watch:
-            if st.button("إزالة من التبريد", key=f"uncool_{gid}", use_container_width=True):
-                set_watch({k: v for k, v in watch.items() if k != gid})
-        elif st.button(f"❄ ابدأ التبريد 30 يوماً · {t.get('symbol') or gid}", key=f"cool_{gid}", use_container_width=True):
-            low = hr_cash is None or hr_cash < opps.HR_BUY_AT
-            st.session_state["opps_msg"] = (f"بدأ تبريد {t.get('name') or gid} اليوم، وتعيد الأداة فحصه بعد 30 يوماً. "
-                                            + (ui_opps.NO_BUY_TEXT + "." if low else "الشراء يبقى قرارك بعد كتابة التعديل."))
-            set_watch({**watch, gid: today.isoformat()})
-    rows = [(gid, c, found.get(gid)) for gid, c in cools.items()]
+        state = cools.get(gid)
+        mark = " · ❄ تبريد" if state else ""
+        with st.expander(f"المرتبة {t.get('rank')} · {t.get('name')} ({t.get('symbol') or gid}) · النتيجة {t.get('score') or 0:.0f} من 100{mark}"):
+            html(ui_opps.detail_card(t, state, hr_cash, today))
+            if not portfolio:
+                st.caption("احفظ محفظتك أولاً في تبويب «محفظتي» ليُحفظ التبريد في رابطك.")
+            elif gid in watch:
+                if st.button("إزالة من التبريد", key=f"uncool_{gid}", use_container_width=True):
+                    set_watch({k: v for k, v in watch.items() if k != gid})
+            elif st.button(f"❄ ابدأ التبريد 30 يوماً · {t.get('symbol') or gid}", key=f"cool_{gid}", use_container_width=True):
+                low = hr_cash is None or hr_cash < opps.HR_BUY_AT
+                st.session_state["opps_msg"] = (f"بدأ تبريد {t.get('name') or gid} اليوم، وتعيد الأداة فحصه بعد 30 يوماً. "
+                                                + (ui_opps.NO_BUY_TEXT + "." if low else "الشراء يبقى قرارك بعد كتابة التعديل."))
+                set_watch({**watch, gid: {"start": today.isoformat(), "price": t.get("price")}})
+    rows = [(gid, c, live(found.get(gid))) for gid, c in cools.items()]
     html(ui_opps.cooling_card(rows, hr_cash))
     for gid, c, t in rows:
-        if gid not in {x.get("gecko") for x in out.get("top") or []} and st.button(
+        if gid not in {x.get("gecko") for x in top} and st.button(
                 f"إزالة {(t or {}).get('symbol') or gid} من التبريد", key=f"uncool_list_{gid}", use_container_width=True):
             set_watch({k: v for k, v in watch.items() if k != gid})
     html(ui_opps.list_card("مراقبة فقط", "اجتازت بوابات الرفض لكن ينقصها حقل أساسي أو تدقيق أمني، فلا تدخل العشرة الأوائل.",
@@ -7728,7 +8198,7 @@ def opps_tab(data: dict, portfolio: dict | None, now: datetime) -> None:
     with st.expander("المرفوضة: أبرز 10 وأسباب رفضها"):
         html(ui_opps.list_card("المرفوضة", "مرتبة حسب إيراد 30 يوماً.", out.get("rejected") or [], "reject"))
         html(ui_opps.list_card("خارج النطاق", "مستبعدة بالتعريف لا بالجودة.", out.get("excluded") or [], "reason"))
-    with st.expander("كيف يعمل الفحص وحدوده"):
+    with st.expander("كيف يعمل الفحص وكيف تقرأ البطاقة"):
         html(ui_opps.method())
 
 
@@ -8135,7 +8605,7 @@ def dashboard() -> None:
             with st.expander("كيف تُحسب السيناريوهات"):
                 html(ui_scenarios.method(sc))
     with tabs[5]:
-        opps_tab(data, portfolio, now)
+        opps_tab(data, portfolio, now, prices)
     with tabs[6]:
         html(ui_lab.lab_intro())
         if lab_out:
