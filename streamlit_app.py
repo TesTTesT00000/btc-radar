@@ -13,7 +13,7 @@ import sys
 import types
 
 _APP_DIR = os.path.dirname(os.path.abspath(__file__))
-_ORDER = ['config', 'http', 'cache', 'sources', 'engine', 'metrics', 'collect', 'ui', 'v51', 'feed', 'ui_v51', 'store', 'cycles', 'ui_cycles', 'bonds', 'lab', 'risk', 'ui_lab', 'ui_bonds', 'scenarios', 'ui_scenarios']
+_ORDER = ['config', 'http', 'cache', 'sources', 'opps', 'engine', 'metrics', 'collect', 'ui', 'v51', 'feed', 'ui_v51', 'store', 'cycles', 'ui_cycles', 'bonds', 'lab', 'risk', 'ui_lab', 'ui_bonds', 'scenarios', 'ui_scenarios', 'ui_opps']
 _SOURCES: dict[str, str] = {}
 
 # ======================================================================
@@ -76,6 +76,8 @@ TTL = {
     "hy": 6 * 3600,
     "usdnok": 6 * 3600,
     "coins": 25,
+    # new-opportunities screen: about 70 requests and a minute of work, so every 6 hours
+    "opps": 21600,
     "derivs": 900,
     # cycles tab: weekly and monthly series change slowly
     "gold_hist": 3 * 3600,
@@ -1270,6 +1272,691 @@ def chain_state(base: str = "https://mempool.space/api") -> dict:
 '''
 
 # ======================================================================
+# radar/opps.py
+# ======================================================================
+_SOURCES['opps'] = r'''"""Top new opportunities: an institutional screen and watchlist for the high-risk sleeve. Not a buy list.
+
+It never buys or sells, and nothing here changes a rule in the Today tab. A token that passes is a candidate
+for research after the constitution's 30-day cooling period, within the high-risk sleeve (5% under V5.1),
+bought only when the sleeve's cash reaches 150 dollars.
+
+Funnel (every number keeps its source; a missing core number is never scored as neutral)
+1. Universe: the 200 protocols with the most revenue over 30 days (DefiLlama /overview/fees), grouped by parent
+   protocol (one token), without CEXs, stablecoin issuers, liquid staking or restaking derivatives, chains, and
+   without the portfolio's own assets (BTC, ETH, SOL, LINK).
+2. Bulk gates: holders revenue over 30 days above zero; fees over 30 days of 50,000 dollars or more; no exploit in
+   the last 90 days (DefiLlama /hacks); TVL not down 40% in 30 days and, for TVL businesses, at least 5 million.
+3. Per protocol (DefiLlama /summary/fees, the 60 largest survivors): the token (gecko_id), at least 6 months of
+   revenue, and the revenue turn (last 90 days over the 90 before; 1.3x or more is an inflection).
+4. Market gates (CoinGecko /coins/markets, one call): 24h volume of 500,000 dollars or more; volume / market cap
+   between 0.1% and 100%; market cap / FDV and circulating / total supply of 15% or more.
+5. Deep check (CoinGecko price history, the 25 best so far): the price over 90 days, the distance from the 200-day
+   average, and the measured dilution: circulating supply = market cap / price each day, its growth over 180 days.
+   Net yield = holders revenue per year / market cap − yearly supply growth. Rejected when negative, and when
+   revenue fell more than 30% in 90 days while the price fell too (a falling knife).
+6. Coverage and audit gates: a token missing any core field, or with no audit on DefiLlama, is watch-only and
+   cannot enter the top 10.
+7. Score out of 100, each part shown: revenue and accrual 30, tokenomics and dilution 20, revenue quality 15,
+   liquidity and access 15, valuation divergence 10, revenue inflection 10.
+
+The ranking is a research priority, not an expected return: a fair backtest is impossible because dead tokens
+disappear from the data (survivorship).
+"""
+from __future__ import annotations
+
+import math
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime, timedelta, timezone
+
+from . import http
+from .config import secret
+
+UTC = timezone.utc
+LLAMA = "https://api.llama.fi"
+CG = "https://api.coingecko.com/api/v3"
+BIG_TIMEOUT = (8, 60)
+
+UNIVERSE = 200
+DEEP_LLAMA = 60
+DEEP_CG = 25
+TOP = 10
+HR_BUY_AT = 150.0
+CG_PAUSE = 2.2          # seconds between CoinGecko history calls: under 30 a minute, the Demo plan's limit
+
+EXCLUDE_CATEGORIES = {"CEX", "Stablecoin Issuer", "Stablecoins", "Liquid Staking", "Liquid Restaking", "Restaked BTC",
+                      "Chain", "Wallets"}
+CORE_GECKO = {"bitcoin", "ethereum", "solana", "chainlink", "wrapped-bitcoin", "weth", "staked-ether"}
+CORE_SYMBOLS = {"BTC", "ETH", "SOL", "LINK", "WBTC", "WETH", "STETH"}
+STABLE_SYMBOLS = {"USDT", "USDC", "DAI", "USDS", "USDE", "FDUSD", "PYUSD", "USD1", "TUSD", "FRAX", "GHO", "CRVUSD", "RLUSD"}
+TVL_CATEGORIES = {"Dexs", "Lending", "Derivatives", "Yield", "Yield Aggregator", "CDP", "Options", "Liquidity manager",
+                  "Restaking", "Basis Trading", "RWA", "Insurance", "Bridge", "Cross Chain", "Perps", "Synthetics"}
+
+MIN_FEES_30D = 50_000
+MIN_VOLUME = 500_000
+MIN_REVENUE_DAYS = 182
+INFLECTION = 1.3
+KNIFE_REVENUE = -0.30
+KILL_REVENUE = -0.50
+TVL_DROP = -0.40
+MIN_TVL = 5_000_000
+MIN_RATIO = 0.15
+DEEP_RESEARCH_SCORE = 60
+
+CORE_FIELDS = (("hr30", "عائد الحائزين 30 يوماً"), ("fees30", "الرسوم 30 يوماً"), ("age_days", "عمر الإيراد"),
+               ("inflection", "انعطاف الإيراد"), ("mc", "القيمة السوقية"), ("fdv", "القيمة المخففة بالكامل"),
+               ("volume", "حجم التداول"), ("price_chg_90", "تغير السعر 90 يوماً"), ("dilution", "التضخم المقاس"))
+
+SOURCES = {
+    "fees": "DefiLlama /overview/fees", "revenue": "DefiLlama /overview/fees (dailyRevenue)",
+    "hr": "DefiLlama /overview/fees (dailyHoldersRevenue)", "summary": "DefiLlama /summary/fees",
+    "protocols": "DefiLlama /protocols", "lite": "DefiLlama /lite/protocols2", "hacks": "DefiLlama /hacks",
+    "markets": "CoinGecko /coins/markets", "chart": "CoinGecko /coins/{id}/market_chart",
+    "kraken": "Kraken AssetPairs", "coinbase": "Coinbase Exchange products",
+}
+
+
+# ------------------------------------------------------------------ small helpers
+def _f(x) -> float | None:
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    return v if math.isfinite(v) else None
+
+
+def _clip(x: float, lo: float = 0.0, hi: float = 1.0) -> float:
+    return max(lo, min(hi, x))
+
+
+def _pctile(values: dict[str, float | None]) -> dict[str, float]:
+    """Percentile rank (0..1) of each value among the known ones."""
+    known = sorted(v for v in values.values() if v is not None)
+    out = {}
+    for k, v in values.items():
+        if v is None or not known:
+            continue
+        below = sum(1 for x in known if x < v)
+        equal = sum(1 for x in known if x == v)
+        out[k] = (below + 0.5 * equal) / len(known)
+    return out
+
+
+def _title(slug: str) -> str:
+    return " ".join(w.capitalize() for w in slug.replace("parent#", "").split("-"))
+
+
+# ------------------------------------------------------------------ 1. universe from the bulk lists
+def entities(fees_rows, rev_rows, hr_rows) -> list[dict]:
+    """Fee-list rows grouped into one entity per token (parent protocol when there is one)."""
+    rows: dict[str, dict] = {}
+    for kind, data in (("fees", fees_rows), ("rev", rev_rows), ("hr", hr_rows)):
+        for r in data or []:
+            if not isinstance(r, dict):
+                continue
+            pid = str(r.get("defillamaId") or r.get("id") or r.get("slug") or r.get("name") or "")
+            if not pid:
+                continue
+            row = rows.setdefault(pid, {"id": pid, "name": r.get("displayName") or r.get("name"), "slug": r.get("slug"),
+                                        "parent": r.get("parentProtocol"), "category": r.get("category"),
+                                        "type": r.get("protocolType"), "fees30": None, "rev30": None, "hr30": None})
+            row[{"fees": "fees30", "rev": "rev30", "hr": "hr30"}[kind]] = _f(r.get("total30d"))
+            for k in ("parent", "category", "type", "slug"):
+                if not row.get(k) and r.get({"parent": "parentProtocol", "type": "protocolType"}.get(k, k)):
+                    row[k] = r.get({"parent": "parentProtocol", "type": "protocolType"}.get(k, k))
+    groups: dict[str, dict] = {}
+    for row in rows.values():
+        key = row["parent"] or f"dl:{row['id']}"
+        g = groups.setdefault(key, {"key": key, "slug": (row["parent"] or "").replace("parent#", "") or row["slug"],
+                                    "name": _title(row["parent"]) if row["parent"] else row["name"],
+                                    "children": [], "fees30": None, "rev30": None, "hr30": None,
+                                    "category": None, "_top": -1.0, "type": row["type"]})
+        g["children"].append(row["id"])
+        for k in ("fees30", "rev30", "hr30"):
+            if row[k] is not None:
+                g[k] = (g[k] or 0.0) + row[k]
+        weight = row["rev30"] if row["rev30"] is not None else (row["fees30"] or 0.0)
+        if weight > g["_top"]:
+            g["_top"], g["category"] = weight, row["category"]
+            if row["type"]:
+                g["type"] = row["type"]
+    out = []
+    for g in groups.values():
+        g.pop("_top", None)
+        out.append(g)
+    return out
+
+
+_EXCLUDE_LOWER = {c.lower() for c in EXCLUDE_CATEGORIES}
+_EXCLUDE_WORDS = ("cex", "stablecoin", "liquid staking", "liquid restaking", "restaked")
+_STABLE_ISSUERS = ("tether", "circle", "paxos", "first digital", "paypal usd", "ripple usd")
+
+
+def out_of_scope(g: dict) -> bool:
+    """CEXs, stablecoin issuers, liquid staking and restaking derivatives and chains, by category or name."""
+    cat = str(g.get("category") or "").lower()
+    name = str(g.get("name") or "").lower()
+    return (g.get("type") == "chain" or cat in _EXCLUDE_LOWER or any(w in cat for w in _EXCLUDE_WORDS)
+            or name.endswith(" cex") or any(name.startswith(w) for w in _STABLE_ISSUERS))
+
+
+def universe(groups: list[dict]) -> tuple[list[dict], list[dict]]:
+    """The 200 largest by 30-day revenue after the category exclusions, and the excluded ones."""
+    kept, excluded = [], []
+    for g in groups:
+        if out_of_scope(g):
+            excluded.append({**g, "reason": f"خارج النطاق ({g.get('category') or 'سلسلة'})"})
+        else:
+            kept.append(g)
+    kept.sort(key=lambda g: -(g["rev30"] or 0.0))
+    return kept[:UNIVERSE], excluded
+
+
+# ------------------------------------------------------------------ 2. bulk gates
+def index_protocols(protocols, lite) -> dict[str, dict]:
+    """Per DefiLlama id: audits, gecko id, symbol, listing date and TVL now / a month ago."""
+    out: dict[str, dict] = {}
+    for p in protocols or []:
+        if not isinstance(p, dict):
+            continue
+        pid = str(p.get("id") or p.get("defillamaId") or "")
+        if not pid:
+            continue
+        audits = _f(p.get("audits")) or 0
+        out[pid] = {"audited": bool(audits > 0 or p.get("audit_links")), "gecko": p.get("gecko_id"),
+                    "symbol": p.get("symbol"), "listed": _f(p.get("listedAt")), "tvl": _f(p.get("tvl")), "tvl_m": None,
+                    "parent": p.get("parentProtocol")}
+    for p in lite or []:
+        if not isinstance(p, dict):
+            continue
+        pid = str(p.get("defillamaId") or "")
+        if not pid:
+            continue
+        e = out.setdefault(pid, {"audited": None, "gecko": None, "symbol": p.get("symbol"), "listed": _f(p.get("listedAt")),
+                                 "tvl": None, "tvl_m": None, "parent": p.get("parentProtocol")})
+        e["gecko"] = e["gecko"] or p.get("geckoId")
+        e["tvl"] = e["tvl"] if e["tvl"] is not None else _f(p.get("tvl"))
+        e["tvl_m"] = _f(p.get("tvlPrevMonth"))
+    return out
+
+
+def recent_hacks(hacks, now: datetime, days: int = 90) -> dict[str, dict]:
+    """Exploits in the last `days`, by DefiLlama id and by parent id."""
+    cut = (now - timedelta(days=days)).timestamp()
+    out = {}
+    for h in hacks or []:
+        if not isinstance(h, dict) or (_f(h.get("date")) or 0) < cut:
+            continue
+        info = {"name": h.get("name"), "date": datetime.fromtimestamp(_f(h["date"]), UTC).date().isoformat(),
+                "amount": _f(h.get("amount")), "technique": h.get("technique") or h.get("classification")}
+        for k in (h.get("defillamaId"), h.get("parentProtocolId")):
+            if k:
+                out[str(k)] = info
+    return out
+
+
+def bulk_gates(g: dict, idx: dict, hacks: dict) -> str | None:
+    """The first failed bulk gate, or None."""
+    if not g.get("hr30") or g["hr30"] <= 0:
+        return "لا عائد للحائزين (لا توزيع ولا شراء أو حرق)"
+    if (g.get("fees30") or 0) < MIN_FEES_30D:
+        return "رسوم 30 يوماً أقل من 50 ألف دولار"
+    hit = hacks.get(g["key"]) or next((hacks[c] for c in g["children"] if c in hacks), None)
+    if hit:
+        return f"ثغرة خلال 90 يوماً ({hit['date']})"
+    kids = [idx[c] for c in g["children"] if c in idx]
+    tvl = sum(k["tvl"] for k in kids if k.get("tvl")) if any(k.get("tvl") for k in kids) else None
+    tvl_m = sum(k["tvl_m"] for k in kids if k.get("tvl_m")) if any(k.get("tvl_m") for k in kids) else None
+    g["tvl"], g["tvl_change_30"] = tvl, (tvl / tvl_m - 1) if tvl and tvl_m else None
+    g["audited"] = any(k.get("audited") for k in kids) if kids else None
+    g["gecko_hint"] = next((k["gecko"] for k in kids if k.get("gecko")), None)
+    g["symbol_hint"] = next((k["symbol"] for k in kids if k.get("symbol") and k["symbol"] != "-"), None)
+    listed = [k["listed"] for k in kids if k.get("listed")]
+    g["listed"] = datetime.fromtimestamp(min(listed), UTC).date().isoformat() if listed else None
+    if g["tvl_change_30"] is not None and g["tvl_change_30"] <= TVL_DROP:
+        return "انهيار TVL بنسبة 40% أو أكثر في 30 يوماً"
+    if g.get("category") in TVL_CATEGORIES and tvl is not None and tvl < MIN_TVL:
+        return "TVL أقل من 5 ملايين دولار"
+    return None
+
+
+# ------------------------------------------------------------------ 3. revenue history per protocol
+def revenue_profile(chart, today: date) -> dict:
+    """Age of revenue, the 90-day turn and month-to-month stability from a daily [[ts, value], ...] chart."""
+    days = []
+    for p in chart or []:
+        try:
+            d = datetime.fromtimestamp(float(p[0]), UTC).date()
+            v = float(p[1])
+        except (TypeError, ValueError, IndexError, OSError):
+            continue
+        if d < today:                                   # today's figure is a partial day
+            days.append((d, max(v, 0.0)))
+    days.sort()
+    if not days:
+        return {"age_days": None, "inflection": None, "rev_chg_90": None, "months_ok": None, "first": None}
+    first = next((d for d, v in days if v > 0), None)
+    last = days[-1][0]
+    vals = {d: v for d, v in days}
+
+    def total(a: int, b: int) -> float:
+        return sum(vals.get(last - timedelta(days=i), 0.0) for i in range(a, b))
+
+    r90, r180 = total(0, 90), total(90, 180)
+    months = [total(30 * i, 30 * (i + 1)) for i in range(6)]
+    mean = sum(months) / 6
+    age = (last - first).days + 1 if first else 0
+    return {"age_days": age, "first": first.isoformat() if first else None,
+            "inflection": r90 / r180 if r180 > 0 else None, "rev_chg_90": r90 / r180 - 1 if r180 > 0 else None,
+            "r90": r90, "r90_180": r180,
+            "months_ok": sum(1 for m in months if mean > 0 and m >= 0.5 * mean) if mean > 0 else 0,
+            "top_month_share": max(months) / sum(months) if sum(months) > 0 else None}
+
+
+# ------------------------------------------------------------------ 4-5. market data
+def market_gates(m: dict) -> str | None:
+    vol, mc, fdv = m.get("volume"), m.get("mc"), m.get("fdv")
+    if vol is not None and vol < MIN_VOLUME:
+        return "حجم تداول 24 ساعة أقل من 500 ألف دولار"
+    if vol and mc:
+        if vol / mc > 1.0:
+            return "حجم التداول أكبر من القيمة السوقية (شبهة تداول وهمي)"
+        if vol / mc < 0.001:
+            return "سيولة ضعيفة جداً (حجم أقل من 0.1% من القيمة السوقية)"
+    if mc and fdv and mc / fdv < MIN_RATIO:
+        return "القيمة السوقية أقل من 15% من المخففة بالكامل"
+    circ, total = m.get("circulating"), m.get("total_supply")
+    if circ and total and circ / total < MIN_RATIO:
+        return "المعروض المتداول أقل من 15% من الكلي"
+    return None
+
+
+def market_row(c: dict) -> dict:
+    return {"price": _f(c.get("current_price")), "mc": _f(c.get("market_cap")) or None,
+            "fdv": _f(c.get("fully_diluted_valuation")) or None, "volume": _f(c.get("total_volume")),
+            "circulating": _f(c.get("circulating_supply")), "total_supply": _f(c.get("total_supply")),
+            "ath_chg": _f(c.get("ath_change_percentage")), "symbol": (c.get("symbol") or "").upper(),
+            "cg_name": c.get("name")}
+
+
+def history_profile(chart: dict | None) -> dict:
+    """Price over 90 days, distance from the 200-day average and measured dilution from a CoinGecko chart."""
+    out = {"price_chg_90": None, "vs_ma200": None, "dilution": None, "supply_days": None}
+    if not isinstance(chart, dict):
+        return out
+    prices = [(int(t), float(v)) for t, v in (chart.get("prices") or []) if v and float(v) > 0]
+    caps = {int(t) // 86_400_000: float(v) for t, v in (chart.get("market_caps") or []) if v and float(v) > 0}
+    if len(prices) < 91:
+        return out
+    by_day = {t // 86_400_000: v for t, v in prices}
+    days = sorted(by_day)
+    pv = [by_day[d] for d in days]
+    out["price_chg_90"] = pv[-1] / pv[-91] - 1
+    if len(pv) >= 200:
+        out["vs_ma200"] = pv[-1] / (sum(pv[-200:]) / 200) - 1
+    supply = [(d, caps[d] / by_day[d]) for d in days if d in caps]
+    if len(supply) >= 91:
+        span = min(180, supply[-1][0] - supply[0][0])
+        start = next((s for d, s in supply if d >= supply[-1][0] - span), supply[0][1])
+        growth = supply[-1][1] / start - 1 if start > 0 else None
+        if growth is not None and span >= 90:
+            out["dilution"] = (1 + growth) ** (365 / span) - 1 if growth > -1 else None
+            out["supply_days"] = span
+    return out
+
+
+def listing_sets(kraken, coinbase) -> tuple[set, set]:
+    kr, cb = set(), set()
+    for p in ((kraken or {}).get("result") or {}).values() if isinstance(kraken, dict) else []:
+        ws = (p or {}).get("wsname") or ""
+        if "/" in ws:
+            base, quote = ws.split("/", 1)
+            if quote in ("USD", "EUR", "USDT", "USDC"):
+                kr.add({"XBT": "BTC", "XDG": "DOGE"}.get(base, base).upper())
+    for p in coinbase or []:
+        if isinstance(p, dict) and p.get("status", "online") == "online" and not p.get("trading_disabled"):
+            if p.get("quote_currency") in ("USD", "EUR", "USDT", "USDC"):
+                cb.add(str(p.get("base_currency", "")).upper())
+    return kr, cb
+
+
+# ------------------------------------------------------------------ 6-7. gates on the deep data, score, verdict
+def deep_gates(t: dict) -> str | None:
+    if t.get("rev_chg_90") is not None and t.get("price_chg_90") is not None:
+        if t["rev_chg_90"] < KNIFE_REVENUE and t["price_chg_90"] < 0:
+            return "الإيراد هبط أكثر من 30% في 90 يوماً مع هبوط السعر (سكين ساقطة)"
+    if t.get("net_yield") is not None and t["net_yield"] < 0:
+        return "العائد الصافي سالب: تضخم المعروض أكبر من عائد الحائزين"
+    return None
+
+
+def missing(t: dict) -> list[str]:
+    return [label for key, label in CORE_FIELDS if t.get(key) is None]
+
+
+def score_all(tokens: list[dict]) -> None:
+    """Scores (0-100) with each part kept, percentiles taken within the scored set."""
+    p_hr = _pctile({t["key"]: t.get("hr30") for t in tokens})
+    p_yield = _pctile({t["key"]: t.get("hr_yield") for t in tokens})
+    p_pf = _pctile({t["key"]: t.get("pf") for t in tokens})
+    p_vol = _pctile({t["key"]: t.get("volume") for t in tokens})
+    for t in tokens:
+        k = t["key"]
+        parts = {}
+        parts["revenue"] = 10 * p_hr.get(k, 0) + 10 * p_yield.get(k, 0) + 10 * (1 - p_pf[k] if k in p_pf else 0)
+        ratio = (t["mc"] / t["fdv"]) if t.get("mc") and t.get("fdv") else None
+        dil = t.get("dilution")
+        parts["tokenomics"] = (10 * _clip((ratio - MIN_RATIO) / (1 - MIN_RATIO)) if ratio is not None else 0) + (
+            10 * _clip(1 - max(dil, 0) / 0.30) if dil is not None else 0)
+        share = (t["hr30"] / t["fees30"]) if t.get("hr30") and t.get("fees30") else None
+        parts["quality"] = (8 * (t["months_ok"] or 0) / 6 if t.get("months_ok") is not None else 0) + (
+            7 * _clip(share / 0.5) if share is not None else 0)
+        vm = t.get("vol_mc")
+        band = 0.0
+        if vm is not None:
+            band = 5.0 if 0.005 <= vm <= 0.30 else 5 * _clip(vm / 0.005) if vm < 0.005 else 5 * _clip(1 - (vm - 0.30) / 0.70)
+        listed = (3 if t.get("kraken") else 0) + (2 if t.get("coinbase") else 0)
+        parts["liquidity"] = 5 * p_vol.get(k, 0) + band + listed
+        div = 0.0
+        if t.get("price_chg_90") is not None and t.get("rev_chg_90") is not None and t["rev_chg_90"] > -1:
+            comp = (1 + t["price_chg_90"]) / (1 + t["rev_chg_90"])
+            t["compression"] = comp
+            if comp > 0:
+                div = 7 * _clip((math.log(1.6) - math.log(comp)) / (math.log(1.6) - math.log(0.6)))
+        if t.get("vs_ma200") is not None and t["vs_ma200"] <= 0.5:
+            div += 3
+        parts["valuation"] = div
+        inf = t.get("inflection")
+        parts["inflection"] = 0.0 if inf is None or inf < 1 else (
+            2 + 4 * (inf - 1) / (INFLECTION - 1) if inf < INFLECTION else 6 + 4 * _clip((inf - INFLECTION) / (2 - INFLECTION)))
+        t["parts"] = {key: round(v, 1) for key, v in parts.items()}
+        t["score"] = round(sum(parts.values()), 1)
+
+
+PART_MAX = {"revenue": 30, "tokenomics": 20, "quality": 15, "liquidity": 15, "valuation": 10, "inflection": 10}
+PART_NAMES = {"revenue": "الإيراد والعائد للحائزين", "tokenomics": "اقتصاد الرمز والتضخم", "quality": "جودة الإيراد",
+              "liquidity": "السيولة والإدراج", "valuation": "التقييم والتباعد", "inflection": "انعطاف الإيراد"}
+
+
+def kill_switches(t: dict) -> list[dict]:
+    """The four exits, each with its state today."""
+    rc, hr, ny = t.get("rev_chg_90"), t.get("hr30"), t.get("net_yield")
+    listed = bool(t.get("kraken") or t.get("coinbase"))
+    vol_ok = (t.get("volume") or 0) >= MIN_VOLUME
+    return [
+        {"name": "الإيراد يهبط 50% خلال 90 يوماً", "now": None if rc is None else f"{rc * 100:+.0f}%",
+         "state": None if rc is None else ("hit" if rc <= KILL_REVENUE else "near" if rc <= -0.30 else "ok")},
+        {"name": "عائد الحائزين يصل إلى صفر", "now": None if hr is None else f"{hr:,.0f} دولار في 30 يوماً",
+         "state": None if hr is None else ("hit" if hr <= 0 else "ok")},
+        {"name": "العائد الصافي يصبح سالباً", "now": None if ny is None else f"{ny * 100:+.1f}% سنوياً",
+         "state": None if ny is None else ("hit" if ny < 0 else "near" if ny < 0.01 else "ok")},
+        {"name": "إلغاء الإدراج أو جفاف السيولة",
+         "now": ("Kraken" if t.get("kraken") else "") + (" · " if t.get("kraken") and t.get("coinbase") else "")
+                + ("Coinbase" if t.get("coinbase") else "") or "غير مدرج في Kraken ولا Coinbase",
+         "state": "hit" if not vol_ok else ("ok" if listed else "near")},
+    ]
+
+
+def bear_case(t: dict) -> list[str]:
+    out = []
+    if t.get("dilution") is not None and t["dilution"] > 0.10:
+        out.append(f"المعروض يزيد {t['dilution'] * 100:.0f}% سنوياً، فالعائد للحائزين يُستهلك بالتضخم.")
+    if t.get("mc") and t.get("fdv") and t["mc"] / t["fdv"] < 0.5:
+        out.append(f"القيمة السوقية {t['mc'] / t['fdv'] * 100:.0f}% فقط من المخففة بالكامل: فك قفل قادم محتمل.")
+    if t.get("top_month_share") is not None and t["top_month_share"] > 0.35:
+        out.append("أكثر من ثلث إيراد 6 أشهر جاء في شهر واحد: الإيراد قد يكون موجة مؤقتة.")
+    if t.get("rev_chg_90") is not None and t["rev_chg_90"] < 0:
+        out.append(f"الإيراد في آخر 90 يوماً أقل بـ{-t['rev_chg_90'] * 100:.0f}% من الـ90 قبلها.")
+    if t.get("vs_ma200") is not None and t["vs_ma200"] > 0.5:
+        out.append(f"السعر أعلى من متوسط 200 يوم بـ{t['vs_ma200'] * 100:.0f}%: مخاطرة الشراء بعد صعود حاد.")
+    if not (t.get("kraken") or t.get("coinbase")):
+        out.append("غير مدرج في Kraken ولا Coinbase: الوصول من النرويج أصعب ومخاطر المنصات أعلى.")
+    if t.get("pf") is not None and t["pf"] > 50:
+        out.append(f"السعر يساوي {t['pf']:.0f} ضعفاً للرسوم السنوية: تقييم مرتفع.")
+    elif t.get("pf") is not None and t["pf"] < 8:
+        out.append("مضاعف رسوم منخفض قد يعني أن السوق يتوقع هبوط الرسوم (فخ قيمة)، لا أنه رخيص.")
+    if t.get("inflection") is not None and t["inflection"] >= INFLECTION:
+        out.append("الانعطاف قد يكون موجة نشاط مؤقتة (حوافز أو مضاربة)، والتبريد 30 يوماً يختبر ذلك.")
+    if t.get("hr30") and t.get("fees30") and t["hr30"] / t["fees30"] < 0.15:
+        out.append(f"الحائزون يأخذون {t['hr30'] / t['fees30'] * 100:.0f}% فقط من الرسوم، والباقي للمزودين أو الخزينة.")
+    out.append("أي بروتوكول قد يتعرض لثغرة أو منافسة تنقل الرسوم إلى غيره؛ والرموز الصغيرة تهبط أكثر من BTC في الأسواق الهابطة.")
+    return out[:4]
+
+
+def verdict(t: dict) -> tuple[str, str]:
+    if t.get("reject"):
+        return "reject", "مرفوض"
+    if t.get("watch_reason"):
+        return "watch_only", "مراقبة فقط"
+    if (t.get("score") or 0) >= DEEP_RESEARCH_SCORE:
+        return "research", "بحث معمّق بعد التبريد"
+    return "watch", "مراقبة"
+
+
+# ------------------------------------------------------------------ the screen
+def screen(fetch: dict, now: datetime | None = None, cg_key: bool = True) -> dict:
+    """Run the funnel. `fetch` holds callables: fees, revenue, hr, protocols, lite, hacks (no args),
+    summary(slug), markets(ids), chart(gecko_id), kraken, coinbase. Any of them may fail."""
+    now = now or datetime.now(UTC)
+    today = now.date()
+    errors: list[str] = []
+
+    def call(name, *args):
+        try:
+            return fetch[name](*args)
+        except Exception as exc:  # noqa: BLE001 - a failed source leaves its fields missing
+            errors.append(f"{SOURCES.get(name, name)}: {type(exc).__name__}")
+            return None
+
+    groups = entities(call("fees"), call("revenue"), call("hr"))
+    if not groups:
+        return {"ok": False, "as_of": now.isoformat(timespec="seconds"), "errors": errors, "reason": "لا بيانات رسوم"}
+    uni, excluded = universe(groups)
+    idx = index_protocols(call("protocols"), call("lite"))
+    hacks = recent_hacks(call("hacks"), now)
+    rejected, passed = [], []
+    for g in uni:
+        reason = bulk_gates(g, idx, hacks)
+        (rejected if reason else passed).append({**g, "reject": reason} if reason else g)
+    passed.sort(key=lambda g: -(g["rev30"] or 0.0))
+    deep = passed[:DEEP_LLAMA]
+    beyond = passed[DEEP_LLAMA:]
+
+    def summary(g):
+        return g, call("summary", g["slug"]) if g.get("slug") else None
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        summaries = list(pool.map(summary, deep))
+    tokens = []
+    for g, s in summaries:
+        s = s if isinstance(s, dict) else {}
+        gecko = s.get("gecko_id") or g.get("gecko_hint")
+        symbol = (s.get("symbol") or g.get("symbol_hint") or "").upper().strip("- ")
+        t = {**g, "name": s.get("name") or g["name"], "gecko": gecko, "symbol": symbol, "logo": s.get("logo")}
+        if gecko in CORE_GECKO or symbol in CORE_SYMBOLS:
+            excluded.append({**t, "reason": "من أصول محفظتك الأساسية"})
+            continue
+        if symbol in STABLE_SYMBOLS:
+            excluded.append({**t, "reason": "عملة مستقرة"})
+            continue
+        if not gecko:
+            rejected.append({**t, "reject": "لا رمز متداول موثّق على CoinGecko"})
+            continue
+        t.update(revenue_profile(s.get("totalDataChart"), today) if s else
+                 {"age_days": None, "inflection": None, "rev_chg_90": None, "months_ok": None, "first": None})
+        if t["age_days"] is not None and t["age_days"] < MIN_REVENUE_DAYS:
+            rejected.append({**t, "reject": "أقل من 6 أشهر إيراد"})
+            continue
+        tokens.append(t)
+
+    markets = call("markets", [t["gecko"] for t in tokens]) if tokens else []
+    by_id = {c.get("id"): market_row(c) for c in markets or [] if isinstance(c, dict)}
+    kr, cb = listing_sets(call("kraken"), call("coinbase"))
+    alive = []
+    for t in tokens:
+        t.update(by_id.get(t["gecko"], {}))
+        t["symbol"] = t.get("symbol") or ""
+        t["kraken"], t["coinbase"] = t["symbol"] in kr, t["symbol"] in cb
+        if t.get("mc") and t.get("volume") is not None:
+            t["vol_mc"] = t["volume"] / t["mc"]
+        reason = market_gates(t) if t.get("mc") else None
+        if reason:
+            rejected.append({**t, "reject": reason})
+            continue
+        if t.get("mc"):
+            fees_y = (t.get("fees30") or 0) * 365 / 30
+            t["pf"] = t["mc"] / fees_y if fees_y > 0 else None
+            t["hr_yield"] = (t["hr30"] * 365 / 30) / t["mc"] if t.get("hr30") else None
+        alive.append(t)
+
+    score_all(alive)                                   # provisional order before the price histories
+    alive.sort(key=lambda t: -t["score"])
+    checked, unchecked = alive[:DEEP_CG], alive[DEEP_CG:]
+    for i, t in enumerate(checked):
+        chart = call("chart", t["gecko"]) if cg_key else None
+        if cg_key and i < len(checked) - 1:
+            time.sleep(fetch.get("pause", CG_PAUSE))
+        t.update(history_profile(chart))
+        if t.get("hr_yield") is not None and t.get("dilution") is not None:
+            t["net_yield"] = t["hr_yield"] - t["dilution"]
+    final = []
+    for t in checked:
+        reason = deep_gates(t)
+        if reason:
+            rejected.append({**t, "reject": reason})
+            continue
+        gaps = missing(t)
+        if gaps:
+            t["watch_reason"] = "ينقص: " + "، ".join(gaps)
+        elif t.get("audited") is not True:
+            t["watch_reason"] = "لا تدقيق أمني معلن على DefiLlama"
+        final.append(t)
+    score_all(final)
+    for t in final:
+        t["verdict"], t["verdict_text"] = verdict(t)
+        t["kills"] = kill_switches(t)
+        t["bear"] = bear_case(t)
+        t["missing"] = missing(t)
+        t["fresh"] = t.get("inflection") is not None and t["inflection"] >= INFLECTION
+    eligible = sorted((t for t in final if not t.get("watch_reason")), key=lambda t: -t["score"])
+    watch = sorted((t for t in final if t.get("watch_reason")), key=lambda t: -t["score"])
+    top = eligible[:TOP]
+    for i, t in enumerate(top, 1):
+        t["rank"] = i
+    rejected.sort(key=lambda t: -(t.get("rev30") or 0.0))
+    coverage = (sum(1 - len(missing(t)) / len(CORE_FIELDS) for t in checked) / len(checked)) if checked else 0.0
+    keep = ("key", "name", "symbol", "gecko", "category", "slug", "rev30", "fees30", "hr30", "tvl", "tvl_change_30",
+            "audited", "listed", "first", "age_days", "inflection", "rev_chg_90", "months_ok", "top_month_share",
+            "price", "mc", "fdv", "volume", "vol_mc", "circulating", "total_supply", "ath_chg", "pf", "hr_yield",
+            "price_chg_90", "vs_ma200", "dilution", "supply_days", "net_yield", "compression", "kraken", "coinbase",
+            "score", "parts", "verdict", "verdict_text", "kills", "bear", "missing", "fresh", "rank", "watch_reason",
+            "reject", "reason")
+
+    def slim(t):
+        return {k: t.get(k) for k in keep if k in t}
+
+    return {
+        "ok": True, "as_of": now.isoformat(timespec="seconds"), "cg_key": cg_key, "errors": errors,
+        "counts": {"universe": len(uni), "excluded": len(excluded), "deep": len(checked), "eligible": len(eligible), "watch": len(watch), "rejected": len(rejected),
+                   "beyond": len(beyond) + len(unchecked)},
+        "coverage": coverage,
+        "top": [slim(t) for t in top], "more": [slim(t) for t in eligible[TOP:TOP + 10]],
+        "watch": [slim(t) for t in watch[:10]], "rejected": [slim(t) for t in rejected[:10]],
+        "excluded": [slim(t) for t in excluded[:10]],
+    }
+
+
+# ------------------------------------------------------------------ live fetchers
+def _cg_headers() -> dict:
+    key = secret("CG_API_KEY")
+    return {"x-cg-demo-api-key": key} if key else {}
+
+
+def live_fetchers() -> dict:
+    fees_params = {"excludeTotalDataChart": "true", "excludeTotalDataChartBreakdown": "true"}
+
+    def overview(data_type=None):
+        params = dict(fees_params, **({"dataType": data_type} if data_type else {}))
+        return http.get_json(f"{LLAMA}/overview/fees", params=params, timeout=BIG_TIMEOUT).get("protocols")
+
+    def lite():
+        data = http.get_json(f"{LLAMA}/lite/protocols2", timeout=BIG_TIMEOUT)
+        return data.get("protocols") if isinstance(data, dict) else data
+
+    def summary(slug):
+        return http.get_json(f"{LLAMA}/summary/fees/{slug}", params={"dataType": "dailyRevenue",
+                                                                       "excludeTotalDataChartBreakdown": "true"},
+                             timeout=BIG_TIMEOUT)
+
+    def markets(ids):
+        out = []
+        for i in range(0, len(ids), 250):
+            out += http.get_json(f"{CG}/coins/markets", params={"vs_currency": "usd", "ids": ",".join(ids[i:i + 250]),
+                                                                "per_page": 250, "page": 1},
+                                 headers=_cg_headers(), timeout=(6, 30))
+        return out
+
+    def chart(gecko):
+        return http.get_json(f"{CG}/coins/{gecko}/market_chart", params={"vs_currency": "usd", "days": 365,
+                                                                         "interval": "daily"},
+                             headers=_cg_headers(), timeout=(6, 30))
+
+    return {
+        "pause": CG_PAUSE,
+        "fees": lambda: overview(None), "revenue": lambda: overview("dailyRevenue"),
+        "hr": lambda: overview("dailyHoldersRevenue"),
+        "protocols": lambda: http.get_json(f"{LLAMA}/protocols", timeout=BIG_TIMEOUT), "lite": lite,
+        "hacks": lambda: http.get_json(f"{LLAMA}/hacks", timeout=BIG_TIMEOUT), "summary": summary,
+        "markets": markets, "chart": chart,
+        "kraken": lambda: http.get_json("https://api.kraken.com/0/public/AssetPairs", timeout=(6, 30)),
+        "coinbase": lambda: http.get_json("https://api.exchange.coinbase.com/products", timeout=(6, 30)),
+    }
+
+
+def screen_live() -> dict:
+    """The cache provider: the whole funnel with live sources (about two minutes, in the background).
+
+    When a source the whole screen rests on fails (a fee list, the market list, or most price histories),
+    it raises, so the cache keeps showing the last complete screen instead of a hollow one."""
+    out = screen(live_fetchers(), cg_key=bool(secret("CG_API_KEY")))
+    if not out.get("ok"):
+        raise ValueError(out.get("reason") or "screen failed")
+    errors = out.get("errors") or []
+    vital = [SOURCES[k] for k in ("fees", "revenue", "hr", "markets")]
+    if any(e.startswith(v + ":") for e in errors for v in vital):
+        raise ValueError("vital source failed: " + "; ".join(errors)[:300])
+    charts = sum(1 for e in errors if e.startswith(SOURCES["chart"]))
+    if out.get("cg_key") and charts > max(3, out["counts"].get("deep", 0) // 2):
+        raise ValueError(f"{charts} CoinGecko histories failed")
+    return out
+
+
+# ------------------------------------------------------------------ cooling list kept in the portfolio link
+def parse_watch(text: str | None) -> dict[str, str]:
+    out = {}
+    for part in str(text or "").split(";"):
+        if ":" in part:
+            k, d = part.split(":", 1)
+            k, d = k.strip(), d.strip()
+            try:
+                date.fromisoformat(d)
+            except ValueError:
+                continue
+            if k:
+                out[k] = d
+    return out
+
+
+def format_watch(items: dict[str, str], limit: int = 8) -> str:
+    return ";".join(f"{k}:{d}" for k, d in sorted(items.items(), key=lambda kv: kv[1])[:limit])
+
+
+def cooling(start: str, today: date) -> dict:
+    days = (today - date.fromisoformat(start)).days
+    return {"start": start, "day": max(0, days), "done": days >= 30, "ends": (date.fromisoformat(start) + timedelta(days=30)).isoformat()}
+'''
+
+# ======================================================================
 # radar/engine.py
 # ======================================================================
 _SOURCES['engine'] = r'''"""Decision engine: band scores -> two axes -> 3x3 matrix -> one signal, plus the cycle phase."""
@@ -1781,7 +2468,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import wait as futures_wait
 from datetime import datetime
 
-from . import sources
+from . import opps, sources
 from .cache import CACHED, LIVE, UNAVAILABLE, UTC, DiskCache, Fetched, _parse_time, fetch_resilient
 from .config import FIRST_LOAD_WAIT, TTL
 
@@ -1878,6 +2565,7 @@ PROVIDERS["ig"] = [("FRED (BAMLC0A0CM)", lambda: sources.fred_series("BAMLC0A0CM
 PROVIDERS["tp"] = [("FRED (THREEFYTP10)", lambda: sources.fred_series("THREEFYTP10", 3))]
 PROVIDERS["real_hist"] = [("US Treasury (real yields since 2015)", sources.real_yield_history)]
 PROVIDERS["alts"] = [("Coin Metrics", sources.coinmetrics_alts)]
+PROVIDERS["opps"] = [("DefiLlama + CoinGecko (screen)", opps.screen_live)]
 
 # Keys the constitution and the top of the page need; the cycles tab can fill in a refresh later.
 CORE_KEYS = ("btc_spot", "btc_history", "fng", "mvrv", "dxy", "us10y", "real10y", "fedfunds", "cpi", "stables",
@@ -2401,6 +3089,8 @@ PORTFOLIO_FIELDS = (
     # the sleeve's highest saved value since then, and the last weekly manual check.
     "btc_stop_from", "eth_stop_from", "link_stop_from", "sol_stop_from", "hr_stop_from", "hr_peak",
     "manual_check",
+    # The new-opportunities tab's cooling list: "gecko_id:YYYY-MM-DD;..." (the day cooling started).
+    "watch",
 )
 
 STOP_LEVEL = {"btc": 3, "eth": 3, "link": 3, "sol": 3, "hr": 2}
@@ -2951,8 +3641,9 @@ def stamp_portfolio(old: dict | None, new: dict, today: str) -> dict:
         out["hr_peak"] = max(0 if restart else (num(old.get("hr_peak")) or 0), num(out.get("hr_value")) or 0)
     else:
         out.pop("hr_peak", None)
-    if old.get("manual_check") and not out.get("manual_check"):
-        out["manual_check"] = old["manual_check"]
+    for k in ("manual_check", "watch"):
+        if old.get(k) and not out.get(k):
+            out[k] = old[k]
     return out
 
 
@@ -4344,8 +5035,8 @@ header[data-testid="stHeader"],[data-testid="stToolbar"],[data-testid="stDecorat
 .stTabs button[data-baseweb="tab"]:focus-visible{outline:2px solid var(--steady);outline-offset:2px}
 @media (min-width:900px){.stTabs [data-baseweb="tab-list"]{position:sticky;top:0;z-index:20;background:color-mix(in srgb,var(--bg) 90%,transparent);backdrop-filter:blur(10px)}}
 @media (max-width:640px){
-.stTabs [data-baseweb="tab-list"]{display:grid !important;grid-template-columns:repeat(5,minmax(0,1fr));gap:6px;padding:4px 0 12px}
-.stTabs button[data-baseweb="tab"]{min-height:66px;padding:8px 2px;border-radius:12px}
+.stTabs [data-baseweb="tab-list"]{display:grid !important;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px;padding:4px 0 12px}
+.stTabs button[data-baseweb="tab"]{min-height:60px;padding:7px 2px;border-radius:12px}
 .stTabs button[data-baseweb="tab"] p{flex-direction:column;gap:4px;font-size:11px;font-weight:600;white-space:normal;text-align:center;line-height:1.3}
 .stTabs button[data-baseweb="tab"] [data-testid="stIconMaterial"]{font-size:22px}
 }
@@ -4636,7 +5327,7 @@ CYCLE_SOURCES = (
     ("vix", "مؤشر VIX"), ("spx", "S&P 500"), ("nfci", "الظروف المالية"), ("cu_au", "النحاس ÷ الذهب"),
     ("alts", "أسعار ETH وSOL وLINK اليومية"), ("curve", "منحنى عوائد الخزانة"), ("move", "تقلب السندات MOVE"),
     ("credit", "السندات الخطرة ÷ الحكومية"), ("hy", "فارق السندات عالية المخاطر"), ("ig", "فارق الشركات الجيدة"),
-    ("tp", "علاوة المدة"), ("real_hist", "العائد الحقيقي منذ 2015"),
+    ("tp", "علاوة المدة"), ("real_hist", "العائد الحقيقي منذ 2015"), ("opps", "فحص الفرص الجديدة (DefiLlama وCoinGecko)"),
 )
 
 
@@ -6386,6 +7077,280 @@ def method(sc: dict) -> str:
             + "".join(f"<li>{escape(t)}</li>" for t in items) + "</ol></div>")
 '''
 
+# ======================================================================
+# radar/ui_opps.py
+# ======================================================================
+_SOURCES['ui_opps'] = r'''"""HTML for the new-opportunities tab (radar/opps.py does the screen). Research only: no buy button."""
+from __future__ import annotations
+
+import re
+from datetime import date
+from html import escape
+
+from . import opps
+
+_NUMS = re.compile(r"(?<![\w.$-])([+\-−]?\$?\d[\d,]*(?:\.\d+)?(?:%|x|M|B|K|T)?)(?![\w.])")
+
+CSS = """<style>
+.op-ban{margin:12px 0 0;padding:12px 14px;border-radius:14px;border:1px solid color-mix(in srgb,var(--warn) 55%,var(--line));
+background:color-mix(in srgb,var(--warn) 9%,var(--panel2));font-size:14px;line-height:1.75}
+.op-ban b{color:var(--warn)}
+.op-sum{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:8px;margin-top:12px}
+.op-sum div{background:var(--panel2);border:1px solid var(--line);border-radius:12px;padding:9px 10px}
+.op-sum>div>span{display:block;color:var(--muted);font-size:12px}.op-sum b{font-size:18px}
+.op-tok{border-top:4px solid var(--c)}
+.op-head{display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap}
+.op-head h3{margin:0;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.op-rank{display:inline-grid;place-items:center;min-width:30px;height:30px;border-radius:10px;background:var(--panel2);border:1px solid var(--line);font-size:15px}
+.op-sym{color:var(--muted);font-size:14px;font-weight:600;direction:ltr}
+.op-score{text-align:center}.op-score b{display:block;font-size:30px;line-height:1;color:var(--c)}.op-score small{color:var(--muted);font-size:12px}
+.op-tags{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
+.op-tag{display:inline-block;border-radius:999px;padding:2px 10px;font-size:12px;font-weight:700;color:var(--t);
+background:color-mix(in srgb,var(--t) 18%,transparent);white-space:nowrap}
+.op-facts{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin-top:12px}
+.op-facts div{background:var(--panel2);border:1px solid var(--line);border-radius:12px;padding:8px 10px;min-width:0}
+.op-facts>div>span{display:block;color:var(--muted);font-size:11.5px;line-height:1.4}.op-facts b{font-size:15px}
+.op-facts i{display:block;font-style:normal;color:var(--muted);font-size:10.5px;margin-top:2px;direction:ltr;text-align:right;overflow-wrap:anywhere}
+.op-parts{display:grid;gap:6px;margin-top:12px}
+.op-part{display:grid;grid-template-columns:150px minmax(0,1fr) 52px;gap:8px;align-items:center;font-size:13px}
+.op-part>span:first-child{color:var(--muted)}.op-part>span:last-child{direction:ltr;text-align:left}
+.op-bar{height:8px;border-radius:999px;background:var(--panel2);border:1px solid var(--line);overflow:hidden}.op-bar i{display:block;height:100%;background:var(--c)}
+.op-cols{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:12px}
+.op-cols>div{background:var(--panel2);border:1px solid var(--line);border-radius:12px;padding:10px 12px;font-size:13.5px;line-height:1.7}
+.op-cols h4{margin:0 0 4px;font-size:13px;color:var(--muted);font-weight:600}.op-cols ul{margin:0;padding-inline-start:18px}
+.op-kill{display:grid;gap:6px;margin-top:12px}
+.op-kill div{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 10px;align-items:center;background:var(--panel2);border:1px solid var(--line);border-radius:12px;padding:8px 12px;font-size:13.5px}
+.op-kill small{grid-column:1/-1;color:var(--muted);font-size:12px}
+.op-cool{margin-top:12px;padding:10px 12px;border-radius:12px;border:1px dashed var(--line);background:var(--panel2);font-size:13.5px;line-height:1.7}
+.op-cool.on{border-style:solid;border-color:color-mix(in srgb,var(--steady) 60%,var(--line))}
+.op-cool.ready{border-style:solid;border-color:color-mix(in srgb,var(--go) 60%,var(--line));background:color-mix(in srgb,var(--go) 8%,var(--panel2))}
+.op-cool .no{display:block;margin-top:4px;color:var(--warn);font-weight:700}
+.op-list{display:grid;gap:6px;margin-top:10px}
+.op-list div{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:2px 10px;background:var(--panel2);border:1px solid var(--line);border-radius:12px;padding:8px 12px;font-size:13.5px}
+.op-list small{grid-column:1/-1;color:var(--muted);font-size:12.5px;line-height:1.6}
+.op-src{margin-top:10px;color:var(--muted);font-size:11.5px;line-height:1.6;direction:ltr;text-align:right}
+@media (max-width:640px){.op-sum{grid-template-columns:repeat(3,minmax(0,1fr))}.op-facts{grid-template-columns:repeat(2,minmax(0,1fr))}
+.op-cols{grid-template-columns:1fr}.op-part{grid-template-columns:110px minmax(0,1fr) 44px;font-size:12.5px}.op-score b{font-size:26px}}
+</style>"""
+
+VERDICT_COLOR = {"research": "#2BD67B", "watch": "#4DA3FF", "watch_only": "#FFB020", "reject": "#FF5A5F"}
+STATE = {"ok": ("سليم", "#2BD67B"), "near": ("قريب", "#FFB020"), "hit": ("مُفعّل", "#FF5A5F"), None: ("غير متحقق", "#9AA8B6")}
+COOL_TAG = {"cooling": ("تبريد", "#4DA3FF"), "ready": ("مؤهلة لكتابة تعديل", "#2BD67B"),
+            "failed": ("لم تعد مؤهلة", "#FF5A5F"), "gone": ("غير موجودة", "#9AA8B6")}
+NO_BUY_TEXT = "الشراء غير ممكن حتى يبلغ رصيد الخانة 150$"
+NO_BUY = NO_BUY_TEXT.replace("$", "&#36;")
+
+
+def _n(text) -> str:
+    return _NUMS.sub(lambda m: f'<span class="num">{m.group(0)}</span>', escape(str(text))).replace("$", "&#36;")
+
+
+def money(v) -> str:
+    if v is None:
+        return "—"
+    a = abs(v)
+    for size, unit in ((1e12, "T"), (1e9, "B"), (1e6, "M"), (1e3, "K")):
+        if a >= size:
+            x = v / size
+            return f"${x:,.1f}{unit}" if abs(x) < 100 else f"${x:,.0f}{unit}"
+    return f"${v:,.0f}"
+
+
+def pct(v, signed=True, digits=0) -> str:
+    if v is None:
+        return "—"
+    x = v * 100
+    if abs(x) < 0.5 * 10 ** -digits:
+        x = 0.0
+    return f"{x:+,.{digits}f}%" if signed and x else f"{x:,.{digits}f}%"
+
+
+def _tag(text, color) -> str:
+    return f'<span class="op-tag" style="--t:{color}">{escape(text)}</span>'
+
+
+def _fact(label, value, src=None) -> str:
+    return f'<div><span>{escape(label)}</span><b>{_n(value)}</b>' + (f"<i>{escape(src)}</i>" if src else "") + "</div>"
+
+
+def _when(iso: str | None) -> str:
+    if not iso:
+        return "—"
+    return iso.replace("T", " ")[:16] + " UTC"
+
+
+def notice(text: str) -> str:
+    return f'<p class="op-ban">{_n(text)}</p>'
+
+
+def unavailable(reason: str) -> str:
+    return (f'<div class="rr rr-card"><h3>أفضل 10 فرص جديدة</h3><p class="cap">{escape(reason)}</p>'
+            f'<p class="op-ban"><b>بحثي فقط.</b> لا شراء من هذا التبويب.</p></div>')
+
+
+def intro_card(out: dict, hr_cash) -> str:
+    c = out.get("counts", {})
+    cash = "" if hr_cash is None else f" رصيد خانتك الآن {_n(money(hr_cash))}."
+    boxes = (("فُحص", c.get("universe")), ("اجتاز كل البوابات", c.get("eligible")), ("مراقبة فقط", c.get("watch")),
+             ("مرفوض", c.get("rejected")), ("التغطية", pct(out.get("coverage"), signed=False)),
+             ("آخر تحديث UTC", _when(out.get("as_of"))[11:16]))
+    tiles = "".join(f'<div><span>{escape(a)}</span><b>{_n("—" if b is None else b)}</b></div>' for a, b in boxes)
+    key = "" if out.get("cg_key") else (
+        '<p class="sc-warn strong">مفتاح CoinGecko غير مضاف: لا تاريخ سعر ولا تضخم مقاس، فكل العملات «مراقبة فقط». '
+        'أضف CG_API_KEY في Secrets.</p>')
+    errs = "" if not out.get("errors") else (
+        '<p class="sc-warn">مصادر لم ترد في آخر فحص (حقولها «غير متحقق» وليست محايدة): '
+        + escape("، ".join(sorted(set(e.split(":")[0] for e in out["errors"])))) + "</p>")
+    return (f'<div class="rr rr-card"><h3>أفضل 10 فرص جديدة</h3>'
+            f'<p class="cap">فحص مؤسسي لخانة المخاطرة العالية: من أعلى 200 بروتوكول بإيراد 30 يوماً، بعد بوابات العمر '
+            f'والإيراد والتضخم والسيولة والتدقيق. آخر تحديث {_n(_when(out.get("as_of")))} · يتجدد كل 6 ساعات.</p>'
+            f'<p class="op-ban"><b>بحثي فقط، وليس توصية مالية.</b> لا زر شراء هنا. المرشح يدخل تبريد 30 يوماً كما يشترط '
+            f'دستورك، ثم تعيد الأداة فحصه، والشراء إن حدث فهو ضمن خانة المخاطرة العالية (5%) فقط. '
+            f'{NO_BUY}.{cash}</p><div class="op-sum">{tiles}</div>{key}{errs}</div>')
+
+
+def _thesis(t: dict) -> list[str]:
+    out = []
+    if t.get("hr30"):
+        out.append(f"يعيد للحائزين {money(t['hr30'])} في 30 يوماً"
+                   + (f"، أي {pct(t.get('hr_yield'), signed=False, digits=1)} سنوياً من قيمته السوقية." if t.get("hr_yield") else "."))
+    if t.get("net_yield") is not None:
+        out.append(f"العائد الصافي بعد التضخم المقاس {pct(t['net_yield'], digits=1)} سنوياً.")
+    if t.get("fresh"):
+        out.append(f"انعطاف إيراد: آخر 90 يوماً {t['inflection']:.2f}x مما قبلها.")
+    elif t.get("inflection") is not None:
+        out.append(f"الإيراد مستقر نسبياً: آخر 90 يوماً {t['inflection']:.2f}x مما قبلها.")
+    comp = t.get("compression")
+    if comp is not None and comp < 0.85:
+        out.append("السعر هبط أكثر من الإيراد في 90 يوماً: مضاعف السعر إلى الرسوم انضغط (سؤال بحث، لا إشارة).")
+    if t.get("months_ok") is not None:
+        out.append(f"{t['months_ok']} من آخر 6 أشهر كان إيرادها نصف المتوسط أو أكثر.")
+    return out[:4]
+
+
+def token_card(t: dict, cool: dict | None, hr_cash, today: date) -> str:
+    color = VERDICT_COLOR.get(t.get("verdict"), "#4DA3FF")
+    tags = [_tag(t.get("verdict_text") or "", color)]
+    if t.get("fresh"):
+        tags.append(_tag("انعطاف إيراد", "#4DA3FF"))
+    if t.get("category"):
+        tags.append(_tag(t["category"], "#9AA8B6"))
+    if t.get("kraken"):
+        tags.append(_tag("Kraken", "#9AA8B6"))
+    if t.get("coinbase"):
+        tags.append(_tag("Coinbase", "#9AA8B6"))
+    if t.get("audited") is True:
+        tags.append(_tag("مُدقّق", "#9AA8B6"))
+    ratio = t["mc"] / t["fdv"] if t.get("mc") and t.get("fdv") else None
+    facts = "".join((
+        _fact("إيراد 30 يوماً", money(t.get("rev30")), "DefiLlama"),
+        _fact("للحائزين 30 يوماً", money(t.get("hr30")), "DefiLlama"),
+        _fact("العائد الصافي/سنة", pct(t.get("net_yield"), digits=1), "حساب: عائد الحائزين − التضخم"),
+        _fact("التضخم المقاس/سنة", pct(t.get("dilution"), digits=1), "CoinGecko: القيمة ÷ السعر"),
+        _fact("السعر ÷ الرسوم السنوية", "—" if t.get("pf") is None else f"{t['pf']:.1f}x", "CoinGecko + DefiLlama"),
+        _fact("القيمة السوقية", money(t.get("mc")), "CoinGecko"),
+        _fact("المتداول ÷ المخفف", pct(ratio, signed=False), "CoinGecko"),
+        _fact("انعطاف الإيراد", "—" if t.get("inflection") is None else f"{t['inflection']:.2f}x", "90 ÷ 90–180 يوماً"),
+        _fact("السعر 90 يوماً", pct(t.get("price_chg_90")), "CoinGecko"),
+        _fact("الإيراد 90 يوماً", pct(t.get("rev_chg_90")), "DefiLlama"),
+        _fact("حجم 24 ساعة", money(t.get("volume")), "CoinGecko"),
+        _fact("عمر الإيراد", "—" if t.get("age_days") is None else f"{t['age_days'] // 30} شهراً", "DefiLlama"),
+    ))
+    got = t.get("parts") or {}
+    parts = "".join(
+        f'<div class="op-part"><span>{escape(opps.PART_NAMES[k])}</span><div class="op-bar"><i style="width:'
+        f'{100 * got.get(k, 0) / m:.0f}%"></i></div><span>{_n(format(got.get(k, 0), ".0f") + "/" + str(m))}</span></div>'
+        for k, m in opps.PART_MAX.items())
+    score = format(t.get("score") or 0, ".0f")
+    thesis = "".join(f"<li>{_n(x)}</li>" for x in _thesis(t)) or "<li>—</li>"
+    bear = "".join(f"<li>{_n(x)}</li>" for x in t.get("bear") or [])
+    kills = "".join(
+        f'<div><span>{escape(k["name"])}</span>{_tag(STATE[k["state"]][0], STATE[k["state"]][1])}'
+        f'<small>الآن: {_n(k["now"] or "غير متحقق")}</small></div>' for k in t.get("kills") or [])
+    rank = f'<span class="op-rank">{t["rank"]}</span>' if t.get("rank") else ""
+    watch = f'<p class="sc-warn">{escape(t["watch_reason"])}</p>' if t.get("watch_reason") else ""
+    return (f'<div class="rr rr-card op-tok" style="--c:{color}"><div class="op-head"><div><h3>{rank}{escape(t.get("name") or "")}'
+            f'<span class="op-sym">{escape(t.get("symbol") or "")}</span></h3><div class="op-tags">{"".join(tags)}</div></div>'
+            f'<div class="op-score"><b>{_n(score)}</b><small>من 100 · أولوية بحث</small></div></div>'
+            f'{watch}<div class="op-facts">{facts}</div><div class="op-parts">{parts}</div>'
+            f'<div class="op-cols"><div><h4>لماذا اجتاز</h4><ul>{thesis}</ul></div>'
+            f'<div><h4>الحجة المضادة</h4><ul>{bear}</ul></div></div>'
+            f'<div class="op-cols"><div style="grid-column:1/-1"><h4>مفاتيح الإيقاف الأربعة (إن ملكتها لاحقاً، أي واحد منها يعني الخروج)</h4>'
+            f'<div class="op-kill">{kills}</div></div></div>{cool_box(t, cool, hr_cash, today)}'
+            f'<p class="op-src">{escape(t.get("gecko") or "")} · DefiLlama: {escape(t.get("slug") or "")}</p></div>')
+
+
+def cool_state(t: dict | None, start: str, today: date) -> dict:
+    """Where a cooled token stands today: still cooling, eligible to write an amendment, or no longer eligible."""
+    c = opps.cooling(start, today)
+    if not c["done"]:
+        c.update(state="cooling", text=f"اليوم {c['day']} من 30 · ينتهي {c['ends']}.")
+    elif t is None:
+        c.update(state="gone", text="انتهى التبريد، لكن العملة ليست في نتائج فحص اليوم (خرجت من النطاق أو البيانات ناقصة).")
+    elif t.get("reject"):
+        c.update(state="failed", text=f"انتهى التبريد وأعادت الأداة الفحص: لم تعد مؤهلة ({t['reject']}).")
+    elif t.get("verdict") == "research":
+        c.update(state="ready", text="انتهى التبريد وأعادت الأداة الفحص: «مؤهلة لكتابة تعديل» على خطتك.")
+    else:
+        c.update(state="failed", text=f"انتهى التبريد وأعادت الأداة الفحص: الحكم اليوم «{t.get('verdict_text') or 'مراقبة'}»، "
+                                      "فلا تعديل الآن.")
+    return c
+
+
+def cool_box(t: dict, cool: dict | None, hr_cash, today: date) -> str:
+    low = hr_cash is None or hr_cash < opps.HR_BUY_AT
+    no = f'<span class="no">{NO_BUY}.</span>' if low else (
+        f'<span>رصيد الخانة {_n(money(hr_cash))}: الحد الأدنى للشراء متحقق، والشراء يبقى قرارك بعد كتابة التعديل.</span>')
+    if not cool:
+        return (f'<div class="op-cool">التبريد لم يبدأ. زر «ابدأ التبريد» تحت البطاقة يحفظ تاريخ اليوم في رابط محفظتك، '
+                f'وبعد 30 يوماً تعيد الأداة الفحص.{no}</div>')
+    return f'<div class="op-cool {"ready" if cool["state"] == "ready" else "on"}"><b>التبريد:</b> {_n(cool["text"])}{no}</div>'
+
+
+def cooling_card(rows: list[tuple[str, dict, dict | None]], hr_cash) -> str:
+    if not rows:
+        return ""
+    items = "".join(
+        f'<div><span><b>{escape((t or {}).get("name") or gid)}</b> <span class="op-sym">{escape((t or {}).get("symbol") or "")}</span></span>'
+        f'{_tag(*COOL_TAG[c["state"]])}<small>بدأ {_n(c["start"])} · {_n(c["text"])}</small></div>' for gid, c, t in rows)
+    low = hr_cash is None or hr_cash < opps.HR_BUY_AT
+    return (f'<div class="rr rr-card"><h3>قائمة التبريد</h3><p class="cap">محفوظة في رابط محفظتك. «مؤهلة لكتابة تعديل» '
+            f'تعني أن تكتب التعديل وتعتمده بقواعد دستورك، لا أن تشتري الآن.</p><div class="op-list">{items}</div>'
+            + (f'<p class="op-ban">{NO_BUY}.</p>' if low else "") + "</div>")
+
+
+def list_card(title: str, cap: str, rows: list[dict], field: str) -> str:
+    if not rows:
+        return ""
+    items = "".join(
+        f'<div><span><b>{escape(r.get("name") or "")}</b> <span class="op-sym">{escape(r.get("symbol") or "")}</span></span>'
+        f'<span>{_n(money(r.get("rev30")))}<small style="display:inline;margin-inline-start:4px">إيراد 30 يوماً</small></span>'
+        f'<small>{_n(r.get(field) or "")}</small></div>' for r in rows)
+    return f'<div class="rr rr-card"><h3>{escape(title)}</h3><p class="cap">{escape(cap)}</p><div class="op-list">{items}</div></div>'
+
+
+def method() -> str:
+    gates = (
+        "النطاق: أعلى 200 بروتوكول بإيراد 30 يوماً (DefiLlama)، مجمّعة حسب البروتوكول الأم، بلا منصات مركزية ولا مُصدري عملات مستقرة ولا مشتقات التخزين السائل ولا سلاسل، وبلا BTC وETH وSOL وLINK.",
+        "العمر شرط دخول: 6 أشهر إيراد على الأقل. والحداثة تُقاس بانعطاف الإيراد: آخر 90 يوماً ÷ الـ90 قبلها، و1.3x أو أكثر = انعطاف.",
+        "رفض: لا عائد للحائزين، رسوم 30 يوماً أقل من 50 ألف دولار، ثغرة خلال 90 يوماً، هبوط TVL بنسبة 40% في 30 يوماً، حجم أقل من 500 ألف دولار، الحجم ÷ القيمة أكبر من 100% أو أقل من 0.1%، المتداول أقل من 15% من المخفف.",
+        "التضخم المقاس: المعروض المتداول = القيمة السوقية ÷ السعر لكل يوم من تاريخ CoinGecko، ونموه في 180 يوماً محولاً إلى نسبة سنوية. العائد الصافي = عائد الحائزين السنوي ÷ القيمة السوقية − التضخم؛ سالب = رفض.",
+        "بوابة التباعد: هبوط الإيراد أكثر من 30% في 90 يوماً مع هبوط السعر = سكين ساقطة (رفض). هبوط السعر مع ثبات الإيراد = تقييم انضغط (سؤال بحث).",
+        "بوابة التغطية: كل حقل أساسي يحمل مصدره؛ أي حقل ناقص = «مراقبة فقط»، لأن «غير متحقق» ليس «محايداً». وبوابة التدقيق: لا تدقيق معلن على DefiLlama = مراقبة فقط.",
+        "النتيجة من 100: الإيراد والعائد 30، اقتصاد الرمز 20، جودة الإيراد 15، السيولة والإدراج 15، التقييم والتباعد 10، الانعطاف 10. النسب مئينية داخل المرشحين، فهي ترتيب نسبي لا قيمة مطلقة.",
+        "«بحث معمّق بعد التبريد» = 60 من 100 أو أكثر مع اجتياز كل البوابات. ما دون ذلك «مراقبة».",
+    )
+    limits = (
+        "لا يوجد اختبار تاريخي عادل لهذا الفحص: العملات الميتة تختفي من البيانات (انحياز البقاء)، فالترتيب أولوية بحث وليس عائداً متوقعاً.",
+        "جداول فك القفل ونسب المطلعين في DefiLlama مدفوعة، فالأداة تستعمل بدلاً منها المتداول ÷ المخفف والتضخم المقاس فعلاً.",
+        "الإدراج في Kraken وCoinbase يُطابق بالرمز، وقد يتشابه رمزان لعملتين مختلفتين: تحقق يدوياً قبل أي خطوة.",
+        "مفاتيح الإيقاف تُحسب من آخر فحص (كل 6 ساعات)، وعتبة «قريب» تحذير مبكر وليست قاعدة خروج.",
+    )
+    return ('<div class="rr rr-card"><h3>البوابات بالترتيب</h3><ol>' + "".join(f"<li>{_n(x)}</li>" for x in gates)
+            + '</ol><h3 style="margin-top:12px">حدود الطريقة</h3><ul>' + "".join(f"<li>{_n(x)}</li>" for x in limits)
+            + "</ul></div>")
+'''
+
 
 def _load_radar() -> None:
     """Register the embedded modules as the in-memory package `radar`.
@@ -6440,13 +7405,13 @@ st.set_page_config(
 
 # Optional API keys in .streamlit/secrets.toml become environment variables for the fetchers.
 try:
-    for _key in ("COINGECKO_DEMO_API_KEY", "SOSOVALUE_API_KEY", "FRED_API_KEY"):
+    for _key in ("COINGECKO_DEMO_API_KEY", "CG_API_KEY", "SOSOVALUE_API_KEY", "FRED_API_KEY"):
         if _key in st.secrets and not os.environ.get(_key):
             os.environ[_key] = str(st.secrets[_key])
 except Exception:  # noqa: BLE001 - no secrets file is fine
     pass
 
-from radar import config, cycles, feed, lab, risk, scenarios, store, ui, ui_bonds, ui_cycles, ui_lab, ui_scenarios, ui_v51, v51  # noqa: E402
+from radar import config, cycles, feed, lab, opps, risk, scenarios, store, ui, ui_bonds, ui_cycles, ui_lab, ui_opps, ui_scenarios, ui_v51, v51  # noqa: E402
 from radar.cache import DiskCache  # noqa: E402
 from radar.collect import CORE_KEYS, CYCLE_KEYS, collect_all  # noqa: E402
 from radar.engine import MATRIX, cycle_phase, decide  # noqa: E402
@@ -6706,6 +7671,65 @@ def scenario_chart(sc: dict | None, p: dict | None, key: str, halving: str | Non
 @st.cache_resource
 def _scenario_store() -> dict:
     return {}
+
+
+def opps_tab(data: dict, portfolio: dict | None, now: datetime) -> None:
+    """New opportunities: research only. The cooling list lives in the portfolio link (field "watch")."""
+    today = now.date()
+    hr_cash = v51.num((portfolio or {}).get("hr_cash")) if portfolio else None
+    f = data.get("opps")
+    out = f.payload if f is not None and f.ok and isinstance(f.payload, dict) else None
+    if out is None:
+        html(ui_opps.unavailable("الفحص يعمل في الخلفية لأول مرة (نحو دقيقتين)، وتظهر النتائج هنا تلقائياً."
+                                 if f is None or f.error == "still loading" else
+                                 "تعذر الفحص الآن: مصادر DefiLlama أو CoinGecko لم ترد. تُعاد المحاولة تلقائياً."))
+    else:
+        html(ui_opps.intro_card(out, hr_cash))
+    if st.button("تحديث الفحص ↻", key="opps_refresh", use_container_width=True,
+                 help="يعيد الفحص كاملاً في الخلفية (نحو دقيقتين)؛ الفحص يتجدد وحده كل 6 ساعات"):
+        collect_all(get_cache(), force=True, keys=["opps"], wait=1.0)
+        st.session_state["opps_msg"] = "بدأ الفحص من جديد في الخلفية؛ تظهر النتائج هنا خلال دقيقتين."
+    msg = st.session_state.pop("opps_msg", None)
+    if msg:
+        html(ui_opps.notice(msg))
+    if out is None:
+        return
+    found = {t.get("gecko"): t for key in ("rejected", "watch", "more", "top") for t in out.get(key) or [] if t.get("gecko")}
+    watch = opps.parse_watch((portfolio or {}).get("watch"))
+    cools = {gid: ui_opps.cool_state(found.get(gid), start, today) for gid, start in watch.items()}
+
+    def set_watch(items: dict) -> None:
+        save_portfolio({**portfolio, "watch": opps.format_watch(items)})
+        st.rerun()
+
+    if not out.get("top"):
+        html(ui_opps.unavailable("لا عملة اجتازت كل البوابات في فحص اليوم. هذا مقبول: الفحص يرفض أكثر مما يقبل."))
+    for t in out.get("top") or []:
+        gid = t.get("gecko")
+        html(ui_opps.token_card(t, cools.get(gid), hr_cash, today))
+        if not portfolio:
+            st.caption("احفظ محفظتك أولاً في تبويب «محفظتي» ليُحفظ التبريد في رابطك.")
+        elif gid in watch:
+            if st.button("إزالة من التبريد", key=f"uncool_{gid}", use_container_width=True):
+                set_watch({k: v for k, v in watch.items() if k != gid})
+        elif st.button(f"❄ ابدأ التبريد 30 يوماً · {t.get('symbol') or gid}", key=f"cool_{gid}", use_container_width=True):
+            low = hr_cash is None or hr_cash < opps.HR_BUY_AT
+            st.session_state["opps_msg"] = (f"بدأ تبريد {t.get('name') or gid} اليوم، وتعيد الأداة فحصه بعد 30 يوماً. "
+                                            + (ui_opps.NO_BUY_TEXT + "." if low else "الشراء يبقى قرارك بعد كتابة التعديل."))
+            set_watch({**watch, gid: today.isoformat()})
+    rows = [(gid, c, found.get(gid)) for gid, c in cools.items()]
+    html(ui_opps.cooling_card(rows, hr_cash))
+    for gid, c, t in rows:
+        if gid not in {x.get("gecko") for x in out.get("top") or []} and st.button(
+                f"إزالة {(t or {}).get('symbol') or gid} من التبريد", key=f"uncool_list_{gid}", use_container_width=True):
+            set_watch({k: v for k, v in watch.items() if k != gid})
+    html(ui_opps.list_card("مراقبة فقط", "اجتازت بوابات الرفض لكن ينقصها حقل أساسي أو تدقيق أمني، فلا تدخل العشرة الأوائل.",
+                           out.get("watch") or [], "watch_reason"))
+    with st.expander("المرفوضة: أبرز 10 وأسباب رفضها"):
+        html(ui_opps.list_card("المرفوضة", "مرتبة حسب إيراد 30 يوماً.", out.get("rejected") or [], "reject"))
+        html(ui_opps.list_card("خارج النطاق", "مستبعدة بالتعريف لا بالجودة.", out.get("excluded") or [], "reason"))
+    with st.expander("كيف يعمل الفحص وحدوده"):
+        html(ui_opps.method())
 
 
 def run_scenarios(data: dict, horizon: int) -> dict | None:
@@ -6976,6 +8000,7 @@ html(ui_v51.CSS)
 html(ui_cycles.CSS)
 html(ui_lab.CSS)
 html(ui_scenarios.CSS)
+html(ui_opps.CSS)
 for _flag, _mode in (("bridge_save", "save"), ("bridge_clear", "clear")):
     if st.session_state.get(_flag):
         bridge(_mode, st.session_state.pop(_flag) if _mode == "save" else "")
@@ -6990,7 +8015,7 @@ def price_bar() -> None:
 
 
 TABS = (("today", "اليوم"), ("account_balance_wallet", "محفظتي"), ("cycle", "الدورات"), ("account_balance", "السندات"),
-        ("query_stats", "السيناريوهات"), ("science", "مختبر الاستراتيجيات"), ("history", "اختبار تاريخي"),
+        ("query_stats", "السيناريوهات"), ("travel_explore", "فرص جديدة"), ("science", "مختبر الاستراتيجيات"), ("history", "اختبار تاريخي"),
         ("map", "خريطة الأسعار"), ("insights", "المؤشرات والرسوم"), ("database", "المصادر"))
 
 
@@ -7110,6 +8135,8 @@ def dashboard() -> None:
             with st.expander("كيف تُحسب السيناريوهات"):
                 html(ui_scenarios.method(sc))
     with tabs[5]:
+        opps_tab(data, portfolio, now)
+    with tabs[6]:
         html(ui_lab.lab_intro())
         if lab_out:
             starts = list(lab_out)
@@ -7121,15 +8148,15 @@ def dashboard() -> None:
         else:
             html(ui_lab.lab_results(None))
         html(ui_lab.evidence())
-    with tabs[6]:
+    with tabs[7]:
         html(ui_cycles.backtest_card(bt))
         backtest_chart(bt)
         if bt:
             with st.expander(f"كل الدفعات ({len(bt['tranches'])})"):
                 html(ui_cycles.tranche_table(bt))
-    with tabs[7]:
-        html(ui_v51.levels_card(res["levels"]))
     with tabs[8]:
+        html(ui_v51.levels_card(res["levels"]))
+    with tabs[9]:
         html(ui_v51.pro_kpis(res["feed"], ctx, stables, derivs))
         left, right = st.columns(2, gap="medium")
         with left:
@@ -7151,7 +8178,7 @@ def dashboard() -> None:
         etf = data.get("etf")
         bars_chart((etf.payload or [])[-90:] if etf and etf.ok else [], "صافي تدفق صناديق BTC الفورية اليومي (مليون $)",
                    "M$", scale=1e-6, red_below=0)
-    with tabs[9]:
+    with tabs[10]:
         html(ui_v51.feed_sources(res["feed"], data))
         html(ui_cycles.cycle_sources(data))
         with st.expander("كيف تُحسب الإشارة · Methodology"):
