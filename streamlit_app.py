@@ -1506,9 +1506,11 @@ def entities(fees_rows, rev_rows, hr_rows) -> list[dict]:
         key = row["parent"] or f"dl:{row['id']}"
         g = groups.setdefault(key, {"key": key, "slug": (row["parent"] or "").replace("parent#", "") or row["slug"],
                                     "name": _title(row["parent"]) if row["parent"] else row["name"],
-                                    "children": [], "fees30": None, "rev30": None, "hr30": None,
+                                    "children": [], "child_slugs": [], "fees30": None, "rev30": None, "hr30": None,
                                     "category": None, "_top": -1.0, "type": row["type"]})
         g["children"].append(row["id"])
+        if row.get("slug"):
+            g["child_slugs"].append((row["rev30"] or row["fees30"] or 0.0, row["slug"]))
         for k in ("fees30", "rev30", "hr30"):
             if row[k] is not None:
                 g[k] = (g[k] or 0.0) + row[k]
@@ -1520,6 +1522,7 @@ def entities(fees_rows, rev_rows, hr_rows) -> list[dict]:
     out = []
     for g in groups.values():
         g.pop("_top", None)
+        g["child_slugs"] = [slug for _, slug in sorted(g["child_slugs"], key=lambda x: -x[0])]
         out.append(g)
     return out
 
@@ -1884,11 +1887,28 @@ def screen(fetch: dict, now: datetime | None = None, cg_key: bool = True) -> dic
     deep = passed[:DEEP_LLAMA]
     beyond = passed[DEEP_LLAMA:]
 
-    def summary(g):
-        return g, call("summary", g["slug"]) if g.get("slug") else None
+    def summary(g, slug=None):
+        try:
+            return fetch["summary"](slug or g["slug"]) if (slug or g.get("slug")) else None
+        except Exception:  # noqa: BLE001 - retried below, then counted
+            return None
 
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        summaries = list(pool.map(summary, deep))
+    # four at a time (DefiLlama answers bursts with errors), then each failure once more, slowly,
+    # and then with the protocol's largest child (a parent's page can be missing while its versions exist)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        got = list(pool.map(summary, deep))
+    summaries, failed = [], 0
+    for g, s_ in zip(deep, got):
+        if s_ is None and g.get("slug"):
+            for slug in [g["slug"]] + [c for c in g.get("child_slugs", []) if c != g["slug"]][:2]:
+                time.sleep(fetch.get("retry_pause", 1.0))
+                s_ = summary(g, slug)
+                if s_ is not None:
+                    break
+            failed += s_ is None
+        summaries.append((g, s_))
+    if failed:
+        errors.append(f"{SOURCES['summary']}: {failed} من {len(deep)}")
     tokens = []
     for g, s in summaries:
         s = s if isinstance(s, dict) else {}
@@ -2027,7 +2047,7 @@ def live_fetchers() -> dict:
                              headers=_cg_headers(), timeout=(6, 30))
 
     return {
-        "pause": CG_PAUSE,
+        "pause": CG_PAUSE, "retry_pause": 1.0,
         "fees": lambda: overview(None), "revenue": lambda: overview("dailyRevenue"),
         "hr": lambda: overview("dailyHoldersRevenue"),
         "protocols": lambda: http.get_json(f"{LLAMA}/protocols", timeout=BIG_TIMEOUT), "lite": lite,
@@ -7397,6 +7417,9 @@ font-size:13.5px;color:var(--ink);font-weight:700}
 .op-list small{grid-column:1/-1;color:var(--muted);font-size:12.5px;line-height:1.6}
 .op-src{margin-top:12px;color:var(--muted);font-size:11.5px;line-height:1.6}
 .op-h{margin:18px 0 8px;font-size:15px;font-weight:700;color:var(--ink)}
+.op-row .op-why{grid-column:2/-1;color:var(--muted);font-size:12px;line-height:1.5}
+[data-testid="stExpander"] .rr-card{padding:14px 14px;margin-bottom:8px}
+[data-testid="stExpander"] details summary p{font-weight:600}
 @media (max-width:640px){
 .op-sum{grid-template-columns:repeat(3,minmax(0,1fr))}.op-sum b{font-size:18px}
 .op-row.op-th{display:none}
@@ -7404,6 +7427,7 @@ font-size:13.5px;color:var(--ink);font-weight:700}
 .op-row .r{grid-row:1/3;align-self:start}.op-row .n{grid-column:2;grid-row:1}.op-row .s{grid-column:3;grid-row:1}
 .op-row .m{display:flex;flex-wrap:wrap;align-items:center;gap:4px 12px;grid-column:2/4;grid-row:2;font-size:13px}
 .op-ml{display:inline}
+.op-row .op-why{grid-row:3}
 .op-two,.op-cols,.op-kill{grid-template-columns:1fr}
 .op-pl{grid-template-columns:repeat(2,minmax(0,1fr))}
 .op-facts{grid-template-columns:repeat(2,minmax(0,1fr))}
@@ -7511,7 +7535,45 @@ def unavailable(reason: str) -> str:
 
 
 # ------------------------------------------------------------------ header
-def intro_card(out: dict, hr_cash, now: datetime) -> str:
+FRIENDLY = {
+    "DefiLlama /summary/fees": "تاريخ الإيراد (DefiLlama)", "DefiLlama /protocols": "التدقيقات وTVL (DefiLlama)",
+    "DefiLlama /lite/protocols2": "TVL قبل شهر (DefiLlama)", "DefiLlama /hacks": "سجل الثغرات (DefiLlama)",
+    "CoinGecko /coins/markets": "الأسعار والقيمة السوقية (CoinGecko)", "CoinGecko /coins/{id}/market_chart": "تاريخ الأسعار (CoinGecko)",
+    "Kraken AssetPairs": "قائمة Kraken", "Coinbase Exchange products": "قائمة Coinbase",
+}
+
+
+def _errors_text(errors: list[str]) -> str:
+    seen, parts = set(), []
+    for e in errors:
+        src, _, rest = e.partition(":")
+        if src in seen:
+            continue
+        seen.add(src)
+        name = FRIENDLY.get(src, src)
+        rest = rest.strip()
+        parts.append(f"{name}: تعذر {rest} بروتوكولاً" if " من " in rest else name)
+    return "، ".join(parts)
+
+
+def key_note(state: str | None, where: str | None = None) -> str:
+    """What the reader sees about CG_API_KEY: missing, found after the last scan, or typed inside a section."""
+    if state == "missing":
+        return ('<div class="sc-warn strong"><b>مفتاح CoinGecko غير موجود في Secrets</b>، فلا تاريخ سعر ولا تضخم مقاس، '
+                'وكل العملات «مراقبة فقط». في Manage app ← Settings ← Secrets اكتب هذا في <b>أول سطر من الملف</b>، '
+                'قبل أي قسم مثل [portfolio]، ثم Save:'
+                '<code style="display:block;direction:ltr;text-align:left;margin-top:8px;padding:8px 10px;border-radius:8px;'
+                'background:var(--panel);font-size:13px">CG_API_KEY = "CG-…"</code></div>')
+    if state == "rescanning":
+        return ('<div class="op-ban">وجدت المفتاح الآن، لكن آخر فحص جرى قبل إضافته. أعدت الفحص في الخلفية '
+                '(نحو دقيقتين)، وتظهر النتائج الكاملة هنا تلقائياً.</div>')
+    if state == "nested" and where:
+        return (f'<p class="sc-warn">المفتاح موجود داخل قسم [{escape(where)}] ويعمل، لكن الأوضح نقله إلى أول ملف Secrets '
+                'قبل أي قسم.</p>')
+    return ""
+
+
+def intro_card(out: dict, hr_cash, now: datetime, key_state: str | None = None, key_where: str | None = None) -> str:
     c = out.get("counts", {})
     as_of = out.get("as_of")
     nxt = None
@@ -7523,12 +7585,12 @@ def intro_card(out: dict, hr_cash, now: datetime) -> str:
              ("مرفوض", c.get("rejected")), ("اكتمال البيانات", pct(out.get("coverage"), signed=False)))
     tiles = "".join(f'<div><span>{escape(a)}</span><b>{_n("—" if b is None else b)}</b></div>' for a, b in boxes)
     cash = "" if hr_cash is None else f" · رصيد خانتك الآن <b>{_n(money(hr_cash))}</b>"
-    key = "" if out.get("cg_key") else (
-        '<p class="sc-warn strong">مفتاح CoinGecko غير مضاف: لا تاريخ سعر ولا تضخم مقاس، فكل العملات «مراقبة فقط». '
-        'أضف CG_API_KEY في Secrets.</p>')
+    if key_state is None and not out.get("cg_key"):
+        key_state = "missing"
+    key = key_note(key_state, key_where)
     errs = "" if not out.get("errors") else (
-        '<p class="sc-warn">مصادر لم ترد في آخر فحص (حقولها «غير متحقق» وليست محايدة): '
-        + escape("، ".join(sorted(set(e.split(":")[0] for e in out["errors"])))) + "</p>")
+        '<p class="sc-warn">بيانات لم ترد في آخر فحص، وحقولها «غير متحقق» لا «محايدة»: '
+        + _n(_errors_text(out["errors"])) + ".</p>")
     return (f'<div class="rr rr-card op-hero"><div class="op-top"><div><h3>أفضل 10 فرص جديدة</h3>'
             f'<p class="cap">لخانة المخاطرة العالية · من أعلى 200 بروتوكول بإيراد 30 يوماً بعد بوابات العمر والإيراد والتضخم '
             f'والسيولة والتدقيق</p></div><span class="op-pill">بحثي فقط · ليس توصية</span></div>'
@@ -7770,6 +7832,26 @@ def list_card(title: str, cap: str, rows: list[dict], field: str) -> str:
     return f'<div class="rr rr-card"><h3>{escape(title)}</h3><p class="cap">{escape(cap)}</p><div class="op-list">{items}</div></div>'
 
 
+def watch_card(rows: list[dict]) -> str:
+    """Watch only: passed the reject gates but miss a core field or an audit. Price, move and trend still shown."""
+    if not rows:
+        return ""
+    items = []
+    for t in rows:
+        tr = opps.trend(t)
+        items.append(
+            f'<div class="op-row" style="--c:#FFB020"><span class="r">·</span>'
+            f'<span class="n"><b>{escape(t.get("name") or "")}</b><small><span class="op-sym">{escape(t.get("symbol") or "")}</span>'
+            f' · إيراد 30 يوماً {_n(money(t.get("rev30")))}</small></span>'
+            f'<span class="m"><span class="p">{_usd(price(t.get("price")))}</span>'
+            f'<span><small class="op-ml">24 ساعة</small>{chg(t.get("chg_24h"))}</span><span>{_trend_chip(tr)}</span>'
+            f'<span><small class="op-ml">قبل سنة</small>{chg(t.get("chg_1y"), 0)}</span></span>'
+            f'<span class="s"><b>{_n(format(t.get("score") or 0, ".0f"))}</b></span>'
+            f'<small class="op-why">{_n(t.get("watch_reason") or "")}</small></div>')
+    return (f'<div class="rr rr-card"><h3>مراقبة فقط</h3><p class="cap">اجتازت بوابات الرفض لكن ينقصها حقل أساسي أو تدقيق أمني، '
+            f'فلا تدخل العشرة الأوائل حتى تكتمل.</p><div class="op-board">{"".join(items)}</div></div>')
+
+
 def heading(text: str) -> str:
     return f'<div class="rr op-h">{escape(text)}</div>'
 
@@ -7858,12 +7940,28 @@ st.set_page_config(
 )
 
 # Optional API keys in .streamlit/secrets.toml become environment variables for the fetchers.
-try:
-    for _key in ("COINGECKO_DEMO_API_KEY", "CG_API_KEY", "SOSOVALUE_API_KEY", "FRED_API_KEY"):
-        if _key in st.secrets and not os.environ.get(_key):
-            os.environ[_key] = str(st.secrets[_key])
-except Exception:  # noqa: BLE001 - no secrets file is fine
-    pass
+# A key typed under the [portfolio] section (TOML puts every line after a [section] header inside it) is found too.
+SECRET_KEYS = ("COINGECKO_DEMO_API_KEY", "CG_API_KEY", "SOSOVALUE_API_KEY", "FRED_API_KEY")
+SECRET_WHERE: dict[str, str] = {}
+
+
+def _find_secret(name: str):
+    try:
+        if name in st.secrets:
+            return str(st.secrets[name]).strip(), "top"
+        for section, value in st.secrets.items():
+            if hasattr(value, "keys") and name in value:
+                return str(value[name]).strip(), str(section)
+    except Exception:  # noqa: BLE001 - no secrets file is fine
+        pass
+    return None, None
+
+
+for _key in SECRET_KEYS:
+    _value, _where = _find_secret(_key)
+    if _value:
+        os.environ[_key] = _value
+        SECRET_WHERE[_key] = _where
 
 from radar import config, cycles, feed, lab, opps, risk, scenarios, sources, store, ui, ui_bonds, ui_cycles, ui_lab, ui_opps, ui_scenarios, ui_v51, v51  # noqa: E402
 from radar.cache import DiskCache  # noqa: E402
@@ -8127,6 +8225,11 @@ def _scenario_store() -> dict:
     return {}
 
 
+@st.cache_resource
+def _opps_memo() -> dict:
+    return {}
+
+
 def opps_tab(data: dict, portfolio: dict | None, now: datetime, prices: dict) -> None:
     """New opportunities: research only. The cooling list lives in the portfolio link (field "watch")."""
     today = now.date()
@@ -8138,7 +8241,19 @@ def opps_tab(data: dict, portfolio: dict | None, now: datetime, prices: dict) ->
                                  if f is None or f.error == "still loading" else
                                  "تعذر الفحص الآن: مصادر DefiLlama أو CoinGecko لم ترد. تُعاد المحاولة تلقائياً."))
     else:
-        html(ui_opps.intro_card(out, hr_cash, now))
+        key_now = bool(os.environ.get("CG_API_KEY"))
+        where = SECRET_WHERE.get("CG_API_KEY")
+        state = None if out.get("cg_key") else "missing"
+        if key_now and not out.get("cg_key"):
+            # the key was added after this scan: scan again once, in the background
+            memo = _opps_memo()
+            if memo.get("rescan_for") != out.get("as_of"):
+                memo["rescan_for"] = out.get("as_of")
+                collect_all(get_cache(), force=True, keys=["opps"], wait=0.5)
+            state = "rescanning"
+        elif key_now and where and where != "top":
+            state = "nested"
+        html(ui_opps.intro_card(out, hr_cash, now, state, where))
     if st.button("تحديث الفحص ↻", key="opps_refresh", use_container_width=True,
                  help="يعيد الفحص كاملاً في الخلفية (نحو دقيقتين)؛ الفحص يتجدد وحده كل 6 ساعات"):
         collect_all(get_cache(), force=True, keys=["opps"], wait=1.0)
@@ -8150,7 +8265,8 @@ def opps_tab(data: dict, portfolio: dict | None, now: datetime, prices: dict) ->
         return
     watch = opps.parse_watch((portfolio or {}).get("watch"))
     # live prices for the board, the cards and the cooling list ride the price bar's CoinGecko call
-    shown = [t.get("gecko") for t in (out.get("top") or []) + (out.get("more") or []) if t.get("gecko")]
+    shown = [t.get("gecko") for t in (out.get("top") or []) + (out.get("more") or []) + (out.get("watch") or [])
+             if t.get("gecko")]
     sources.EXTRA_IDS[:] = list(dict.fromkeys(shown + list(watch)))[:40]
     coins_f = data.get("coins")
     live_at = coins_f.fetched_at if coins_f is not None and coins_f.ok else None
@@ -8193,8 +8309,7 @@ def opps_tab(data: dict, portfolio: dict | None, now: datetime, prices: dict) ->
         if gid not in {x.get("gecko") for x in top} and st.button(
                 f"إزالة {(t or {}).get('symbol') or gid} من التبريد", key=f"uncool_list_{gid}", use_container_width=True):
             set_watch({k: v for k, v in watch.items() if k != gid})
-    html(ui_opps.list_card("مراقبة فقط", "اجتازت بوابات الرفض لكن ينقصها حقل أساسي أو تدقيق أمني، فلا تدخل العشرة الأوائل.",
-                           out.get("watch") or [], "watch_reason"))
+    html(ui_opps.watch_card([live(t) for t in out.get("watch") or []]))
     with st.expander("المرفوضة: أبرز 10 وأسباب رفضها"):
         html(ui_opps.list_card("المرفوضة", "مرتبة حسب إيراد 30 يوماً.", out.get("rejected") or [], "reject"))
         html(ui_opps.list_card("خارج النطاق", "مستبعدة بالتعريف لا بالجودة.", out.get("excluded") or [], "reason"))
@@ -8365,7 +8480,7 @@ def load_portfolio() -> dict | None:
     except Exception:  # noqa: BLE001 - no secrets file
         saved = None
     if saved:
-        return {k: saved[k] for k in saved}
+        return {k: saved[k] for k in saved if k in v51.PORTFOLIO_FIELDS}
     bridge("restore")
     return None
 
